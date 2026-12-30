@@ -26,6 +26,24 @@ const edit = (env, chat, msgId, text, kb) =>
     reply_markup: kb ? { inline_keyboard: kb } : undefined,
   });
 
+// tg() 返回的是 Telegram 的整包响应，message_id 在 result 里（以前直接取 tip.message_id 是 undefined，
+// editMessageText 就缺 message_id 报 400，导致「正在加载…」那条消息永远改不动）。
+function msgIdOf(r) {
+  if (!r) return 0;
+  if (r.result && r.result.message_id) return r.result.message_id;
+  return r.message_id || 0;
+}
+
+// 改不了（被删 / 太旧 / not modified）就补发一条，别让用户干等
+async function editOrSend(env, chat, msgId, text, kb) {
+  if (msgId) {
+    const r = await edit(env, chat, msgId, text, kb).catch(() => null);
+    if (r && r.ok) return r;
+    if (r && /not modified/i.test(String(r.description || ""))) return r;
+  }
+  return send(env, chat, text, kb).catch(() => null);
+}
+
 async function sendDoc(env, chat, name, text) {
   const fd = new FormData();
   fd.append("chat_id", String(chat));
@@ -197,7 +215,7 @@ async function onlineSearch(env, chat, kw) {
 
   let tip = null;
   try { tip = await send(env, chat, `🔍 正在搜《${kw}》…（${sources.length} 个书源）`); } catch {}
-  const mid = tip && tip.message_id;
+  const mid = msgIdOf(tip);
 
   let books = [];
   try {
@@ -212,11 +230,7 @@ async function onlineSearch(env, chat, kw) {
     v = resultView({ kw, books }, 0);
   }
 
-  if (mid) {
-    const r = await edit(env, chat, mid, v.text, v.kb).catch(() => null);
-    if (r && (r.ok || /not modified/i.test(r.description || ""))) return;
-  }
-  await send(env, chat, v.text, v.kb);
+  await editOrSend(env, chat, mid, v.text, v.kb);
 }
 
 function tocView(st, page) {
@@ -249,10 +263,11 @@ async function openBook(env, chat, idx) {
   const sources = await loadSources(env);
   const src = sources.find(s => s.idx === b.srcIdx);
   if (!src) { await send(env, chat, "这个书源不在了，重新搜一下。"); return; }
-  const tip = await send(env, chat, `📖 正在加载《${b.name}》的目录…`);
+  const tip = await send(env, chat, `📖 正在加载《${b.name}》的目录…`).catch(() => null);
+  const mid = msgIdOf(tip);
   let toc;
   try { toc = await loadToc(src, b.url); }
-  catch (e) { await edit(env, chat, tip.message_id, `《${b.name}》加载失败：${(e && e.message) || "书源可能失效了"}`); return; }
+  catch (e) { await editOrSend(env, chat, mid, `《${b.name}》加载失败：${(e && e.message) || "书源可能失效了"}`); return; }
   const st = {
     book: b, chapters: toc.chapters, page: 0,
     info: {
@@ -265,7 +280,7 @@ async function openBook(env, chat, idx) {
   };
   await kvPut(env, "t:" + chat, st);
   const v = tocView(st, 0);
-  await edit(env, chat, tip.message_id, v.text, v.kb);
+  await editOrSend(env, chat, mid, v.text, v.kb);
 }
 
 async function readChapter(env, chat, idx, asFile) {
@@ -276,19 +291,20 @@ async function readChapter(env, chat, idx, asFile) {
   const src = sources.find(s => s.idx === st.book.srcIdx);
   if (!src) { await send(env, chat, "这个书源不在了。"); return; }
   let tip = null;
-  if (!asFile) tip = await send(env, chat, `📖 正在读取「${ch.t}」…`);
+  if (!asFile) tip = await send(env, chat, `📖 正在读取「${ch.t}」…`).catch(() => null);
+  const mid = msgIdOf(tip);
   let text;
   try { text = await loadContent(src, ch.u); }
   catch (e) {
     const msg = `「${ch.t}」没取到正文：${(e && e.message) || "书源可能失效了"}`;
-    if (tip) await edit(env, chat, tip.message_id, msg); else await send(env, chat, msg);
+    await editOrSend(env, chat, mid, msg);
     return;
   }
   if (asFile) {
     await sendDoc(env, chat, `${st.book.name}-${ch.t}.txt`, text);
     return;
   }
-  await edit(env, chat, tip.message_id, `📖 ${ch.t}`);
+  await editOrSend(env, chat, mid, `📖 ${ch.t}`);
   const parts = splitText(text, 3800);
   const limit = 4;
   for (let i = 0; i < Math.min(parts.length, limit); i++) await send(env, chat, parts[i]);
