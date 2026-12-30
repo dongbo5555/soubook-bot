@@ -1,0 +1,67 @@
+搜书机器人 · Cloudflare Worker 版（带 Legado 书源）
+====================================================
+
+这版在上一版 Worker 的基础上，接入了 Legado（阅读 3.0）书源：
+发书名关键词 → 并发搜所有书源 → 点书名看简介和目录 → 点章节在线阅读。
+内置你给的那 22 个书源（sources-data.js），开箱即用，不用上传。
+
+一、文件说明
+  worker.js       主程序（Telegram 收发、搜索/目录/正文、KV 书库）
+  source.js       书源规则引擎（HTML 解析、CSS 选择器、搜索/目录/正文）
+  gbk.js          GBK/GB2312 解码表（抓 gb2312 编码的书站用）
+  sources-data.js 内置的 22 个书源（Legado 格式）
+  sources.json    同一份书源的原始文件（想改书源时用这个）
+  wrangler.toml   Cloudflare 配置（要填 KV 命名空间 ID）
+
+二、部署步骤（沿用你之前那套：GitHub Actions + wrangler）
+  1. @BotFather 建机器人拿 token
+  2. GitHub 建仓库（例如 soubook-bot），把这几个文件传到仓库根目录：
+     worker.js / source.js / gbk.js / sources-data.js / wrangler.toml / .github/workflows/deploy.yml
+  3. Cloudflare 建一个 KV 命名空间（名字随意），把 ID 填进 wrangler.toml 的 id = "..."
+  4. 仓库 Settings > Secrets 加 CLOUDFLARE_API_TOKEN、CLOUDFLARE_ACCOUNT_ID
+  5. Actions 跑 deploy；成功后到 Cloudflare 给 Worker 绑域名（或直接用 *.workers.dev 也行）
+  6. Worker 设置 > 变量与机密：
+       BOT_TOKEN      （机密）BotFather 给的 token
+       WEBHOOK_SECRET （机密）自己编一串随机字符
+       ADMIN_IDS      （文本）你的 Telegram 数字 ID，已在 wrangler.toml 里默认写好
+  7. 浏览器打开 https://你的域名/setup?secret=你编的WEBHOOK_SECRET
+     返回 {"ok":true,...} 就绑好 webhook 了
+     （不带 secret 访问 /setup 会返回 forbidden，防止别人改你的 webhook）
+
+三、用法
+  私聊或群里发书名关键词 → 搜在线书源，分页列出结果
+    点书名 → 简介 + 目录（每页 8 章，可翻页）
+    点章节 → 在线读正文；超长章节可点「下载本章 TXT」
+  /src 书名      只搜在线书源
+  /sources       看当前书源列表
+  /random        随机一本本地书库的书
+  /ws /gb /ia 关键词   维基文库 / 古登堡 / Internet Archive 中文书库（公版书）
+  /me            看自己 Telegram ID
+  管理员（ADMIN_IDS）：
+    发 .txt 文件        入库（存 KV）
+    发 书源.json        换书源（Legado 格式，覆盖内置，最多 22→任意个）
+    /reloadsrc          删掉自定义书源，恢复内置 22 个
+    /addurl 书名 链接   URL 拉 txt 入库
+    /delbook 书名       删书
+    /reload /stats      刷新书库索引 / 看书库统计
+  本地书库和在线书源会一起搜：有本地书就先发本地结果，再发在线结果。
+
+四、两个需要注意的限制
+  1. CPU 时间：Cloudflare Workers 免费套餐每次请求只有 10ms CPU。
+     一次搜书要下载并解析 20 多个书源页面，免费版很可能报 1102（CPU 超时）错误。
+     要稳定用书源搜索，需要把 Workers 升级到付费套餐（$5/月起，CPU 30 秒）。
+     只搜本地 KV 书库 / 用 /random 这种不解析网页的功能，免费版能跑。
+  2. KV 写入次数：免费套餐每天 1000 次写。每搜一次书写 1 次、点书 1 次、
+     点章节 1 次，个人用足够；人多了会超配额，升级或换付费套餐就行。
+  3. Telegram 发文件上限 50MB；管理员上传 .txt 入库走 getFile 上限 20MB，
+     更大的书用 /addurl。
+
+五、书源说明
+  内置 22 个书源来自你提供的 书源.json。
+  实测能搜到结果的有：阅友小说、滋滋读书（同模板的：去看、E眼、奇人、一流、第九中文网）、
+  梧桐中文（两个源里有一个可用）、永远的神小说 等；其余源站已失效/被挡，自动跳过快。
+  想增删书源：自己改 sources.json 后发给机器人（管理员），或直接替换 sources-data.js 重新部署。
+  书源规则支持：CSS 选择器（tag/.class/#id/[attr]）、@ 链式、|| 和 && 组合、
+  ##正则##替换、{{key}}/{{page}} 占位、GET/POST searchUrl、gbk/gb2312 页面、
+  目录、正文分页（第 x/y 页 + nextContentUrl）。
+  @js: 规则只支持 result.match(/.../)[1] 这种正则提取，其它 JS 不会执行。
