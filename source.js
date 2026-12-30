@@ -1,0 +1,922 @@
+// Legado（阅读 3.0）书源规则引擎 —— Worker 版
+// 轻量 HTML 解析 + CSS 选择器 + 规则求值 + 搜索 / 目录 / 正文
+
+import { decodeGbk } from "./gbk.js";
+
+const UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36";
+
+// ============================ HTML 解析 ============================
+
+const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
+const RAW_TEXT = new Set(["script", "style", "noscript"]);
+
+const ENTITIES = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", ensp: " ", emsp: " ", thinsp: " ",
+  hellip: "…", mdash: "—", ndash: "–", ldquo: "“", rdquo: "”", lsquo: "‘", rsquo: "’",
+  middot: "·", bull: "•", copy: "©", reg: "®", trade: "™", times: "×", divide: "÷",
+  laquo: "«", raquo: "»", lsaquo: "‹", rsaquo: "›", deg: "°", plusmn: "±",
+  frac12: "½", sup2: "²", sup3: "³", ordf: "ª", ordm: "º", iexcl: "¡", iquest: "¿",
+  cent: "¢", pound: "£", yen: "¥", euro: "€", sect: "§", para: "¶", shy: "", zwsp: "", zwnj: "", zwj: "",
+  larr: "←", rarr: "→", uarr: "↑", darr: "↓", harr: "↔", dagger: "†", Dagger: "‡", permil: "‰",
+};
+
+export function decodeEntities(s) {
+  if (!s || s.indexOf("&") < 0) return s;
+  return s.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]+);/g, (m, e) => {
+    if (e[0] === "#") {
+      const code = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      if (Number.isFinite(code) && code > 0 && code <= 0x10ffff) {
+        try { return String.fromCodePoint(code); } catch { return m; }
+      }
+      return m;
+    }
+    const v = ENTITIES[e.toLowerCase()] ?? ENTITIES[e];
+    return v === undefined ? m : v;
+  });
+}
+
+function pushText(parent, t) {
+  if (!t) return;
+  const txt = decodeEntities(t);
+  const last = parent.children[parent.children.length - 1];
+  if (last && last.text !== undefined) last.text += txt;
+  else parent.children.push({ text: txt, parent });
+}
+
+function findCloseTag(src, tag, from) {
+  const low = "</" + tag;
+  let i = from;
+  while (true) {
+    const p = src.indexOf("</", i);
+    if (p < 0) return -1;
+    if (src.slice(p, p + low.length).toLowerCase() === low) return p;
+    i = p + 2;
+  }
+}
+
+export function parseHtml(src) {
+  if (typeof src !== "string") src = String(src || "");
+  const root = { tag: "#root", attrs: {}, children: [], parent: null };
+  const stack = [root];
+  const n = src.length;
+  let i = 0;
+  while (i < n) {
+    const lt = src.indexOf("<", i);
+    if (lt < 0) { pushText(stack[stack.length - 1], src.slice(i)); break; }
+    if (lt > i) pushText(stack[stack.length - 1], src.slice(i, lt));
+    const c1 = src.charCodeAt(lt + 1);
+    if (c1 === 33) { // '!' 注释 / doctype
+      if (src.startsWith("<!--", lt)) {
+        const e = src.indexOf("-->", lt + 4);
+        i = e < 0 ? n : e + 3;
+      } else {
+        const e = src.indexOf(">", lt);
+        i = e < 0 ? n : e + 1;
+      }
+      continue;
+    }
+    if (c1 === 47) { // 闭合标签
+      const e = src.indexOf(">", lt);
+      if (e < 0) break;
+      let name = src.slice(lt + 2, e).trim().toLowerCase();
+      const sp = name.search(/[\s/]/);
+      if (sp > 0) name = name.slice(0, sp);
+      let k = stack.length - 1;
+      for (; k > 0; k--) if (stack[k].tag === name) break;
+      if (k > 0) stack.length = k;
+      i = e + 1;
+      continue;
+    }
+    if (c1 === 63) { // '?'
+      const e = src.indexOf(">", lt);
+      i = e < 0 ? n : e + 1;
+      continue;
+    }
+    // 开始标签：找到 '>'，引号内的不截断
+    let j = lt + 1, q = 0;
+    while (j < n) {
+      const c = src.charCodeAt(j);
+      if (q) { if (c === q) q = 0; }
+      else if (c === 34 || c === 39) q = c;
+      else if (c === 62) break;
+      j++;
+    }
+    if (j >= n) break;
+    let inside = src.slice(lt + 1, j);
+    let selfClose = false;
+    if (inside.endsWith("/")) { selfClose = true; inside = inside.slice(0, -1); }
+    const nm = /^[a-zA-Z][a-zA-Z0-9:_-]*/.exec(inside);
+    if (!nm) { i = j + 1; continue; }
+    const tag = nm[0].toLowerCase();
+    const attrs = {};
+    let rest = inside.slice(nm[0].length);
+    const attrRe = /([^\s"'=<>`\/]+)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let mm;
+    while ((mm = attrRe.exec(rest))) {
+      const name = mm[1].toLowerCase();
+      if (name in attrs) continue;
+      attrs[name] = decodeEntities(mm[2] ?? mm[3] ?? mm[4] ?? "");
+    }
+    // 常见的隐式闭合
+    const topTag = stack[stack.length - 1].tag;
+    if ((tag === "li" || tag === "p" || tag === "option") && topTag === tag) stack.pop();
+    else if ((tag === "td" || tag === "th") && (topTag === "td" || topTag === "th")) stack.pop();
+    else if (tag === "tr" && (topTag === "td" || topTag === "th")) {
+      while (stack.length > 1 && stack[stack.length - 1].tag !== "tr" && stack[stack.length - 1].tag !== "table") stack.pop();
+    }
+    const parent = stack[stack.length - 1];
+    const el = { tag, attrs, children: [], parent };
+    parent.children.push(el);
+    i = j + 1;
+    if (VOID_TAGS.has(tag) || selfClose) continue;
+    if (tag === "script" || tag === "style") {
+      const close = findCloseTag(src, tag, j + 1);
+      if (close < 0) { i = n; }
+      else {
+        const gt = src.indexOf(">", close);
+        i = gt < 0 ? n : gt + 1;
+      }
+      continue;
+    }
+    stack.push(el);
+  }
+  return root;
+}
+
+// ---- DOM 辅助 ----
+
+function pushAllText(node, out) {
+  if (node.text !== undefined) { out.push(node.text); return; }
+  if (RAW_TEXT.has(node.tag)) return;
+  if (node.tag === "br") { out.push("\n"); return; }
+  for (const c of node.children) pushAllText(c, out);
+}
+
+export function textOf(node) {
+  if (!node) return "";
+  const out = [];
+  pushAllText(node, out);
+  return out.join("");
+}
+
+export function ownTextOf(node) {
+  if (!node || !node.children) return "";
+  let s = "";
+  for (const c of node.children) if (c.text !== undefined) s += c.text;
+  return s;
+}
+
+// textNodes：直接子文本节点（legado 里基本等同 ownText 的节点串）
+export function textNodesOf(node) {
+  if (!node || !node.children) return "";
+  const parts = [];
+  for (const c of node.children) if (c.text !== undefined) parts.push(c.text.trim());
+  return parts.filter(Boolean).join("\n");
+}
+
+function escapeHtmlText(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+function escapeAttr(s) { return String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;"); }
+
+function outerHtml(n) {
+  if (n.text !== undefined) return escapeHtmlText(n.text);
+  let s = "<" + n.tag;
+  for (const k in n.attrs) s += ` ${k}="${escapeAttr(n.attrs[k])}"`;
+  s += ">";
+  if (VOID_TAGS.has(n.tag)) return s;
+  return s + innerHtml(n) + `</${n.tag}>`;
+}
+
+export function innerHtml(node) {
+  if (!node || !node.children) return "";
+  const out = [];
+  for (const c of node.children) out.push(outerHtml(c));
+  return out.join("");
+}
+
+export function attrOf(node, name) {
+  if (!node || !node.attrs) return "";
+  const v = node.attrs[String(name).toLowerCase()];
+  return v === undefined ? "" : v;
+}
+
+export function htmlToText(frag) {
+  const doc = parseHtml(String(frag || ""));
+  return textOf(doc);
+}
+
+// ============================ CSS 选择器 ============================
+
+function splitTopLevel(s, sep) {
+  const out = [];
+  let cur = "", depth = 0, q = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) { cur += c; if (c === q) q = 0; continue; }
+    if (c === '"' || c === "'") { q = c; cur += c; continue; }
+    if (c === "[" || c === "(") depth++;
+    else if (c === "]" || c === ")") depth--;
+    if (c === sep && depth <= 0) { out.push(cur); cur = ""; continue; }
+    cur += c;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function tokenizeGroup(g) {
+  const toks = [];
+  let cur = "";
+  let depth = 0, q = 0;
+  let comb = " ";
+  const pushTok = () => {
+    const t = cur.trim();
+    if (t) toks.push({ comb, simple: parseSimple(t) });
+    cur = "";
+    comb = " ";
+  };
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i];
+    if (q) { cur += c; if (c === q) q = 0; continue; }
+    if (c === '"' || c === "'") { q = c; cur += c; continue; }
+    if (c === "[" || c === "(") depth++;
+    else if (c === "]" || c === ")") depth--;
+    if (depth === 0 && (c === ">" || c === "+" || c === "~")) {
+      pushTok();
+      comb = c;
+      continue;
+    }
+    if (depth === 0 && /\s/.test(c)) {
+      // 空白：可能是后代组合符，也可能是选择器内的（不常见，例如 `a .b`）
+      if (cur.trim()) {
+        // 看后面是否跟着组合符
+        let k = i + 1;
+        while (k < g.length && /\s/.test(g[k])) k++;
+        if (g[k] === ">" || g[k] === "+" || g[k] === "~") { pushTok(); i = k - 1; continue; }
+        pushTok();
+        comb = " ";
+      }
+      continue;
+    }
+    cur += c;
+  }
+  pushTok();
+  return toks;
+}
+
+function parseSimple(raw) {
+  let s = raw.trim();
+  const sel = { tag: null, id: null, cls: [], attrs: [], pseudo: null, idx: null };
+  if (!s || s === "*") { sel.tag = "*"; return sel; }
+  if (s.startsWith("class.")) s = "." + s.slice(6);
+  else if (s.startsWith("id.")) s = "#" + s.slice(3);
+  else if (s.startsWith("tag.")) s = s.slice(4);
+  let i = 0;
+  const n = s.length;
+  while (i < n) {
+    const c = s[i];
+    if (c === "#") {
+      let j = i + 1;
+      while (j < n && !"#.[: ".includes(s[j])) j++;
+      sel.id = s.slice(i + 1, j); i = j;
+    } else if (c === ".") {
+      let j = i + 1;
+      while (j < n && !"#.[: ".includes(s[j])) j++;
+      const part = s.slice(i + 1, j);
+      if (/^-?\d+$/.test(part)) sel.idx = { kind: "one", n: parseInt(part, 10) };
+      else if (part) sel.cls.push(part);
+      i = j;
+    } else if (c === "[") {
+      let j = s.indexOf("]", i);
+      if (j < 0) j = n;
+      parseBracket(sel, s.slice(i + 1, j));
+      i = j + 1;
+    } else if (c === ":") {
+      let j = i + 1;
+      while (j < n && /[a-zA-Z0-9_-]/.test(s[j])) j++;
+      const name = s.slice(i + 1, j).toLowerCase();
+      let arg = null;
+      if (s[j] === "(") {
+        const e = s.indexOf(")", j);
+        if (e > 0) { arg = s.slice(j + 1, e); j = e + 1; }
+      }
+      sel.pseudo = { name, arg };
+      i = j;
+    } else if (c === "*") {
+      sel.tag = "*"; i++;
+    } else {
+      let j = i;
+      while (j < n && !"#.[: ".includes(s[j])) j++;
+      const tag = s.slice(i, j).toLowerCase();
+      if (tag) sel.tag = tag;
+      i = j;
+    }
+  }
+  return sel;
+}
+
+function parseBracket(sel, body) {
+  const b = body.trim();
+  // 索引：[0] [-1] [0,1] [1:2] [2:1]
+  if (/^-?\d+(?::[+-]?\d+)?(?:,-?\d+)*$/.test(b)) {
+    const m = /^(-?\d+)(?::([+-]?\d+))?$/.exec(b);
+    if (m) {
+      const a = parseInt(m[1], 10);
+      if (m[2] === undefined) sel.idx = { kind: "one", n: a };
+      else sel.idx = { kind: "range", a, b: parseInt(m[2], 10) };
+    } else if (b.includes(",")) {
+      sel.idx = { kind: "list", list: b.split(",").map(x => parseInt(x, 10)).filter(Number.isFinite) };
+    }
+    return;
+  }
+  const m = /^([^\s~|^$*!]*?)\s*([~|^$*]?=)\s*(.*)$/.exec(b);
+  if (m) {
+    let val = m[3].trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) val = val.slice(1, -1);
+    sel.attrs.push([m[1].toLowerCase(), m[2], val]);
+  } else if (b) {
+    sel.attrs.push([b.toLowerCase(), "", ""]);
+  }
+}
+
+function applyIdx(arr, idx) {
+  if (!idx) return arr;
+  if (idx.kind === "one") {
+    const n = idx.n < 0 ? arr.length + idx.n : idx.n;
+    return arr[n] ? [arr[n]] : [];
+  }
+  if (idx.kind === "range") {
+    const a = idx.a < 0 ? arr.length + idx.a : idx.a;
+    let b = idx.b < 0 ? arr.length + idx.b : idx.b;
+    if (b < a) { const c = a; return [arr[c]].filter(Boolean); }
+    return arr.slice(a, b + 1);
+  }
+  if (idx.kind === "list") {
+    const out = [];
+    for (const n0 of idx.list) {
+      const n = n0 < 0 ? arr.length + n0 : n0;
+      if (arr[n]) out.push(arr[n]);
+    }
+    return out;
+  }
+  return arr;
+}
+
+function siblingPos(el) {
+  const p = el.parent;
+  if (!p) return { idx: 0, total: 1, sibs: [el] };
+  const sibs = p.children.filter(c => c.tag);
+  return { idx: sibs.indexOf(el), total: sibs.length, sibs };
+}
+
+function matchSimple(el, s) {
+  if (!el || !el.tag || el.tag === "#root") return false;
+  if (s.tag && s.tag !== "*" && el.tag !== s.tag) return false;
+  if (s.id !== null && s.id !== undefined && el.attrs.id !== s.id) return false;
+  if (s.cls.length) {
+    const cs = (el.attrs.class || "").split(/\s+/);
+    for (const c of s.cls) if (!cs.includes(c)) return false;
+  }
+  for (const [name, op, val] of s.attrs) {
+    const v = el.attrs[name];
+    if (v === undefined) return false;
+    if (op === "=" && v !== val) return false;
+    if (op === "^=" && !v.startsWith(val)) return false;
+    if (op === "$=" && !v.endsWith(val)) return false;
+    if (op === "*=" && !v.includes(val)) return false;
+    if (op === "~=" && !v.split(/\s+/).includes(val)) return false;
+    if (op === "|=" && !(v === val || v.startsWith(val + "-"))) return false;
+  }
+  if (s.pseudo) {
+    const nm = s.pseudo.name, arg = s.pseudo.arg;
+    if (nm === "first-child") { if (siblingPos(el).idx !== 0) return false; }
+    else if (nm === "last-child") { const sp = siblingPos(el); if (sp.idx !== sp.total - 1) return false; }
+    else if (nm === "nth-child") {
+      const k = parseInt(arg, 10);
+      if (Number.isFinite(k) && siblingPos(el).idx + 1 !== k) return false;
+    } else if (nm === "contains") {
+      const t = arg || "";
+      if (!textOf(el).includes(t)) return false;
+    }
+  }
+  return true;
+}
+
+function walkDescendants(node, fn) {
+  const kids = node.children;
+  if (!kids) return;
+  for (let i = 0; i < kids.length; i++) {
+    const c = kids[i];
+    if (c.tag === undefined) continue;
+    if (RAW_TEXT.has(c.tag)) continue;
+    fn(c);
+    walkDescendants(c, fn);
+  }
+}
+
+export function select(root, selector) {
+  const groups = splitTopLevel(String(selector || ""), ",");
+  const out = [];
+  const seen = new Set();
+  for (const rawGroup of groups) {
+    const g = rawGroup.trim();
+    if (!g) continue;
+    const toks = tokenizeGroup(g);
+    if (!toks.length) continue;
+    let cur = [root];
+    for (let ti = 0; ti < toks.length; ti++) {
+      const { comb, simple } = toks[ti];
+      const next = [];
+      for (const node of cur) {
+        if (comb === ">") {
+          for (const c of node.children || []) if (c.tag && matchSimple(c, simple)) next.push(c);
+        } else if (comb === "+" || comb === "~") {
+          if (!node.parent) continue;
+          const sibs = node.parent.children.filter(c => c.tag);
+          const pos = sibs.indexOf(node);
+          if (pos < 0) continue;
+          if (comb === "+") { const s1 = sibs[pos + 1]; if (s1 && matchSimple(s1, simple)) next.push(s1); }
+          else for (let k = pos + 1; k < sibs.length; k++) if (matchSimple(sibs[k], simple)) next.push(sibs[k]);
+        } else {
+          walkDescendants(node, (el) => { if (matchSimple(el, simple)) next.push(el); });
+        }
+      }
+      cur = simple.idx ? applyIdx(next, simple.idx) : next;
+      if (!cur.length) break;
+    }
+    for (const n of cur) if (!seen.has(n)) { seen.add(n); out.push(n); }
+  }
+  return out;
+}
+
+// ============================ 规则求值 ============================
+
+const ACCESSORS = new Set([
+  "text", "textNodes", "ownText", "html", "href", "src", "content", "onclick",
+  "value", "title", "alt", "data-original", "_src", "data-src", "srcset",
+  "name", "class", "id", "property", "poster", "data-url",
+]);
+
+function isAccessor(name) { return ACCESSORS.has(name); }
+
+function accessor(el, name) {
+  switch (name) {
+    case "text": return textOf(el).trim();
+    case "textNodes": return textNodesOf(el);
+    case "ownText": return ownTextOf(el).trim();
+    case "html": return innerHtml(el);
+    default: return attrOf(el, name);
+  }
+}
+
+function selectRule(root, rule) {
+  let cur = [root];
+  for (const part of String(rule || "").trim().split("@")) {
+    const p = part.trim();
+    if (!p) continue;
+    if (isAccessor(p)) break;
+    const next = [];
+    for (const n of cur) for (const m of select(n, p)) next.push(m);
+    cur = next;
+    if (!cur.length) break;
+  }
+  return cur;
+}
+
+function evalBody(root, body) {
+  const bodyTrim = body.trim();
+  if (!bodyTrim) return [];
+  const chain = bodyTrim.split("@");
+  let nodes = [root];
+  let strs = [];
+  for (let i = 0; i < chain.length; i++) {
+    const item = chain[i].trim();
+    if (!item) continue;
+    if (item === "text" || isAccessor(item)) {
+      strs = nodes.map(n => accessor(n, item));
+      continue;
+    }
+    if (item.startsWith("js:") || item.startsWith("<js>") || item.startsWith("get:") || item.startsWith("put:")) continue;
+    const next = [];
+    for (const n of nodes) for (const m of select(n, item)) next.push(m);
+    nodes = next;
+    if (!nodes.length) break;
+  }
+  if (strs.length) return strs.filter(s => s && s.trim());
+  return nodes.map(n => textOf(n).trim()).filter(Boolean);
+}
+
+function applyRegexOne(text, re, repl) {
+  if (!re) return text;
+  try {
+    const r = new RegExp(re, "g");
+    return (repl === null || repl === undefined) ? text.replace(r, "") : text.replace(r, repl);
+  } catch {
+    return text;
+  }
+}
+
+function splitRegex(seg) {
+  const i = seg.indexOf("##");
+  if (i < 0) return [seg, []];
+  const body = seg.slice(0, i);
+  const rest = seg.slice(i + 2);
+  const parts = rest.split("##");
+  const rules = [];
+  for (let k = 0; k < parts.length; k += 2) {
+    const re = parts[k];
+    const repl = k + 1 < parts.length ? parts[k + 1] : null;
+    if (re) rules.push([re, repl]);
+  }
+  return [body, rules];
+}
+
+function evalJsSegment(root, seg) {
+  let pre = seg, js = "";
+  let pos = seg.indexOf("@js:");
+  if (pos >= 0) { pre = seg.slice(0, pos); js = seg.slice(pos + 4); }
+  else if ((pos = seg.indexOf("<js>")) >= 0) { pre = seg.slice(0, pos); js = seg.slice(pos + 4); }
+  else return [];
+  js = js.trim();
+  if (!js) return [];
+  const preTrim = pre.trim();
+  const baseVals = (!preTrim || preTrim === "@") ? [textOf(root)] : evalSegment(root, preTrim);
+
+  const p2 = js.indexOf("result.match(/");
+  if (p2 >= 0) {
+    const rest = js.slice(p2 + "result.match(/".length);
+    const end = rest.lastIndexOf("/)");
+    if (end >= 0) {
+      const pat = rest.slice(0, end).replace(/\\\//g, "/");
+      try {
+        const re = new RegExp(pat);
+        const out = [];
+        for (const v of baseVals) {
+          const m = re.exec(v);
+          if (m) out.push(m[1] !== undefined ? m[1] : m[0]);
+        }
+        if (out.length) return out;
+      } catch {}
+    }
+  }
+  return [];
+}
+
+export function evalSegment(root, seg) {
+  const s = String(seg || "").trim();
+  if (!s) return [];
+  if (s.includes("@js:") || s.includes("<js>") || s.includes("@get:") || s.includes("@put:")) return evalJsSegment(root, s);
+  const [body, rules] = splitRegex(s);
+  let vals = body.trim() ? evalBody(root, body) : [];
+  for (const [re, repl] of rules) vals = vals.map(v => applyRegexOne(v, re, repl));
+  return vals.map(x => x.trim()).filter(Boolean);
+}
+
+export function applyTextRegex(text, rule) {
+  const r = String(rule || "").trim();
+  if (!r) return text;
+  const [, rules] = splitRegex(r);
+  let t = text;
+  for (const [re, repl] of rules) t = applyRegexOne(t, re, repl);
+  return t;
+}
+
+export function evalRule(root, rule) {
+  const r = String(rule || "").trim();
+  if (!r) return [];
+  if (r.includes("||")) {
+    for (const part of r.split("||")) {
+      const got = evalRule(root, part);
+      if (got.length) return got;
+    }
+    return [];
+  }
+  const out = [];
+  for (const part of r.split("&&")) {
+    const p = part.trim();
+    if (!p) continue;
+    for (const x of evalSegment(root, p)) out.push(x);
+  }
+  return out;
+}
+
+function evalJoin(root, rule, sep) {
+  return evalRule(root, rule).filter(x => x && x.trim()).join(sep);
+}
+
+// ============================ 书源数据结构 ============================
+
+export function parseSearchUrl(raw) {
+  const out = { path: "", method: "GET", body: null, charset: "" };
+  let su = String(raw || "").trim();
+  if (!su) return out;
+  if (su.includes("{{cookie")) su = su.split("\n").pop().trim();
+  let path = su, opt = null;
+  const p = su.indexOf(",{");
+  if (p >= 0) {
+    path = su.slice(0, p).trim();
+    try { opt = JSON.parse(su.slice(p + 1).trim()); } catch { opt = null; }
+  }
+  out.path = path;
+  if (opt && typeof opt === "object") {
+    out.method = String(opt.method || "GET").toUpperCase();
+    if (opt.body != null) out.body = String(opt.body);
+    if (opt.charset) out.charset = String(opt.charset).toLowerCase();
+  }
+  return out;
+}
+
+export function normalizeSources(json) {
+  const arr = Array.isArray(json) ? json : (json && typeof json === "object" ? [json] : []);
+  const out = [];
+  let idx = 0;
+  for (const s of arr) {
+    if (!s || typeof s !== "object") continue;
+    if (s.enabled === false) continue;
+    const name = String(s.bookSourceName || "").replace(/\s+/g, " ").trim();
+    const base = String(s.bookSourceUrl || "").split("#")[0].trim().replace(/\/+$/, "");
+    if (!name || !/^https?:\/\//i.test(base)) continue;
+    const headers = {};
+    const h = typeof s.header === "string" ? s.header : "";
+    if (h) {
+      try {
+        const o = JSON.parse(h);
+        if (o && typeof o === "object") for (const k in o) if (typeof o[k] === "string") headers[k] = o[k];
+      } catch {}
+    }
+    out.push({
+      idx: idx++, name,
+      group: String(s.bookSourceGroup || "").replace(/\s+/g, " "),
+      base, enabled: true,
+      search: parseSearchUrl(s.searchUrl),
+      headers, raw: s,
+    });
+  }
+  return out;
+}
+
+function ruleOf(src, group, field) {
+  const g = src.raw && src.raw[group];
+  if (!g || typeof g !== "object") return "";
+  const v = g[field];
+  return typeof v === "string" ? v : "";
+}
+
+export function absUrl(base, link) {
+  const l = String(link || "").trim();
+  if (!l) return "";
+  if (/^https?:\/\//i.test(l)) return l;
+  if (l.startsWith("//")) {
+    try { return new URL(base).protocol + l; } catch { return ""; }
+  }
+  try { return new URL(l, base).href; } catch { return ""; }
+}
+
+// ============================ HTTP ============================
+
+function sniffCharset(bytes) {
+  let s = "";
+  const n = Math.min(bytes.length, 2048);
+  for (let i = 0; i < n; i++) s += String.fromCharCode(bytes[i]);
+  const m = /charset\s*=\s*["']?([\w-]+)/i.exec(s);
+  return m ? m[1].toLowerCase() : "";
+}
+
+function decodeBody(buf, charsetHint) {
+  const bytes = new Uint8Array(buf);
+  let cs = (charsetHint || "").toLowerCase();
+  if (!cs) cs = sniffCharset(bytes);
+  if (cs.includes("gbk") || cs.includes("gb2312") || cs.includes("gb18030")) return decodeGbk(bytes);
+  let text = new TextDecoder("utf-8").decode(bytes);
+  if (!cs && (text.match(/\uFFFD/g) || []).length > 8) {
+    const g = decodeGbk(bytes);
+    if ((g.match(/\uFFFD/g) || []).length < (text.match(/\uFFFD/g) || []).length) text = g;
+  }
+  return text;
+}
+
+function timeoutSignal(ms) {
+  try { if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) return AbortSignal.timeout(ms); } catch {}
+  return undefined;
+}
+
+async function httpGet(src, url, timeoutMs = 12000) {
+  const headers = { "user-agent": UA, ...(src.headers || {}) };
+  const res = await fetch(url, { headers, redirect: "follow", signal: timeoutSignal(timeoutMs) });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const buf = await res.arrayBuffer();
+  return decodeBody(buf, src.search.charset || "");
+}
+
+async function httpPost(src, url, body, timeoutMs = 12000) {
+  const headers = { "user-agent": UA, "content-type": "application/x-www-form-urlencoded", ...(src.headers || {}) };
+  const res = await fetch(url, { method: "POST", headers, body, redirect: "follow", signal: timeoutSignal(timeoutMs) });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const buf = await res.arrayBuffer();
+  return decodeBody(buf, src.search.charset || "");
+}
+
+// ============================ 搜索 ============================
+
+function fillStr(s, key, page) {
+  return String(s)
+    .replace(/\{\{\s*key\s*\}\}/g, key)
+    .replace(/\{\{\s*searchKey\s*\}\}/g, key)
+    .replace(/\{\{\s*page\s*\}\}/g, String(page))
+    .replace(/\{key\}/g, key)
+    .replace(/\{page\}/g, String(page));
+}
+
+function cleanTitle(t) {
+  return String(t || "").replace(/\u3000/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function cleanAuthor(a) {
+  let t = String(a || "").trim();
+  for (const p of ["作者：", "作者:", "作 者：", "作 者:"]) {
+    if (t.startsWith(p)) { t = t.slice(p.length).trim(); break; }
+  }
+  return t;
+}
+
+export async function searchSource(src, kw) {
+  if (!src || !src.enabled || !src.search.path) return [];
+  const key = encodeURIComponent(kw);
+  const path = fillStr(src.search.path, key, 1);
+  const url = /^https?:/i.test(path) ? path : absUrl(src.base, path);
+  if (!/^https?:/i.test(url)) return [];
+  const page = src.search.method === "POST"
+    ? await httpPost(src, url, fillStr(src.search.body || "", key, 1), 9000)
+    : await httpGet(src, url, 9000);
+  const doc = parseHtml(page);
+
+  const listRule = ruleOf(src, "ruleSearch", "bookList");
+  const listSel = listRule.split("&&")[0].trim();
+  if (!listSel) return [];
+  const items = selectRule(doc, listSel);
+
+  const rName = ruleOf(src, "ruleSearch", "name");
+  const rAuthor = ruleOf(src, "ruleSearch", "author");
+  const rUrl = ruleOf(src, "ruleSearch", "bookUrl");
+  const rIntro = ruleOf(src, "ruleSearch", "intro");
+  const rKind = ruleOf(src, "ruleSearch", "kind");
+  const rLatest = ruleOf(src, "ruleSearch", "lastChapter");
+
+  const out = [];
+  for (const it of items.slice(0, 30)) {
+    const name = cleanTitle(evalJoin(it, rName, " "));
+    if (!name || name.length > 80) continue;
+    const link = evalJoin(it, rUrl, "");
+    if (!link || link.startsWith("javascript")) continue;
+    const urlAbs = absUrl(src.base, link);
+    if (!/^https?:\/\//i.test(urlAbs)) continue;
+    if (out.some(b => b.url === urlAbs)) continue;
+    out.push({
+      srcIdx: src.idx, srcName: src.name,
+      name,
+      author: cleanAuthor(cleanTitle(evalJoin(it, rAuthor, " "))),
+      intro: cleanTitle(evalJoin(it, rIntro, " ")),
+      kind: cleanTitle(evalJoin(it, rKind, " ")),
+      latest: cleanTitle(evalJoin(it, rLatest, " ")),
+      url: urlAbs,
+    });
+  }
+  return out;
+}
+
+export async function searchAll(sources, kw, perSource = 6) {
+  const results = await Promise.all(sources.map(async (s) => {
+    try { return await searchSource(s, kw); } catch { return []; }
+  }));
+  let all = [];
+  for (const r of results) for (const b of r.slice(0, perSource)) all.push(b);
+  // 同名+同作者去重
+  const seen = new Set();
+  all = all.filter(b => {
+    const k = b.name + "|" + b.author;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  // 关键词相关的排前面
+  const q = kw.toLowerCase();
+  const rank = (b) => {
+    const n = b.name.toLowerCase();
+    if (n === q) return 0;
+    if (n.includes(q)) return 1;
+    const qc = q.replace(/[^\p{L}\p{N}]/gu, "");
+    if (qc && [...qc].every(c => n.includes(c))) return 2;
+    return 3;
+  };
+  all.sort((a, b) => rank(a) - rank(b));
+  return all.slice(0, 60);
+}
+
+// ============================ 目录 ============================
+
+export async function loadToc(src, bookUrl) {
+  const page = await httpGet(src, bookUrl, 15000);
+  const doc = parseHtml(page);
+
+  const bname = evalJoin(doc, ruleOf(src, "ruleBookInfo", "name"), " ");
+  const author = evalJoin(doc, ruleOf(src, "ruleBookInfo", "author"), " ");
+  const intro = evalJoin(doc, ruleOf(src, "ruleBookInfo", "intro"), "\n");
+  const kind = evalJoin(doc, ruleOf(src, "ruleBookInfo", "kind"), " ");
+  const latest = evalJoin(doc, ruleOf(src, "ruleBookInfo", "lastChapter"), " ");
+
+  let tocDoc = doc;
+  let tocSwitched = false;
+  const tocRule = ruleOf(src, "ruleBookInfo", "tocUrl");
+  if (tocRule.trim()) {
+    const links = evalRule(doc, tocRule);
+    if (links.length) {
+      const u = absUrl(src.base, links[0]);
+      if (u && u !== bookUrl && /^https?:\/\//i.test(u)) {
+        try { tocDoc = parseHtml(await httpGet(src, u, 15000)); tocSwitched = true; } catch {}
+      }
+    }
+  }
+
+  const listRule = ruleOf(src, "ruleToc", "chapterList");
+  const chNameRule = ruleOf(src, "ruleToc", "chapterName");
+  const chUrlRule = ruleOf(src, "ruleToc", "chapterUrl");
+
+  let nodes = selectRule(tocDoc, listRule.trim());
+  if (!nodes.length && tocSwitched) nodes = selectRule(doc, listRule.trim());
+
+  const chapters = [];
+  for (const n of nodes) {
+    const t = cleanTitle(evalJoin(n, chNameRule, " "));
+    const u = evalJoin(n, chUrlRule, "");
+    if (!t || !u) continue;
+    const ua = absUrl(src.base, u);
+    if (!/^https?:\/\//i.test(ua)) continue;
+    chapters.push({ t, u: ua });
+  }
+  if (!chapters.length) throw new Error("没解析出章节（这个书源可能已经失效）");
+  return {
+    chapters,
+    name: cleanTitle(bname),
+    author: cleanTitle(author),
+    intro: cleanTitle(intro),
+    kind: cleanTitle(kind),
+    latest: cleanTitle(latest),
+  };
+}
+
+// ============================ 正文 ============================
+
+const PAGE_MARKER_SRC = "第\\s*[\\(（]\\s*(\\d+)\\s*/\\s*(\\d+)\\s*[\\)）]\\s*页";
+
+function findPageMarker(s) {
+  const re = new RegExp(PAGE_MARKER_SRC);
+  const m = re.exec(s);
+  if (!m) return null;
+  const cur = parseInt(m[1], 10), tot = parseInt(m[2], 10);
+  if (!tot || tot > 30 || !cur) return null;
+  return { cur, tot, start: m.index, end: m.index + m[0].length };
+}
+
+export async function loadContent(src, url) {
+  const out = [];
+  let curUrl = url;
+  let totalPages = 0, seenPage = 0;
+  const seenUrls = [];
+
+  for (let hop = 0; hop < 5; hop++) {
+    const page = await httpGet(src, curUrl, 15000);
+    const doc = parseHtml(page);
+    const contentRule = ruleOf(src, "ruleContent", "content");
+    const vals = evalRule(doc, contentRule);
+    if (!vals.length) {
+      if (hop === 0) throw new Error("没解析出正文（这个书源可能失效了）");
+      break;
+    }
+    let part = vals.join("\n");
+    if (part.includes("<")) part = htmlToText(part);
+    let marker = findPageMarker(part);
+    if (!marker) {
+      const m2 = findPageMarker(page);
+      if (m2) { if (hop === 0) totalPages = m2.tot; seenPage = m2.cur; }
+    } else {
+      if (hop === 0) totalPages = marker.tot;
+      seenPage = marker.cur;
+      part = part.slice(0, marker.start) + part.slice(marker.end);
+    }
+    const rr = ruleOf(src, "ruleContent", "replaceRegex");
+    if (rr.trim()) part = applyTextRegex(part, rr);
+    out.push(part.trim());
+
+    if (!totalPages || seenPage >= totalPages) break;
+    const nextRule = ruleOf(src, "ruleContent", "nextContentUrl");
+    if (!nextRule.trim()) break;
+    const links = evalRule(doc, nextRule);
+    if (!links.length) break;
+    const next = absUrl(src.base, links[0]);
+    if (!/^https?:\/\//i.test(next) || next === curUrl || seenUrls.includes(next)) break;
+    seenUrls.push(curUrl);
+    curUrl = next;
+  }
+
+  const text = out.join("\n").split("\n").map(l => l.trim()).filter(Boolean).join("\n");
+  if (!text) throw new Error("正文是空的");
+  return text;
+}
