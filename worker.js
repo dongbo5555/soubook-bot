@@ -343,9 +343,20 @@ async function readChapter(env, chat, idx, asFile) {
 
 const JOB_TTL = 86400;
 const jobKey = (chat) => "job:" + chat;
+const COOL_MS = 10 * 60 * 1000;      // 书源站整站抽风时，暂停 10 分钟再试
+const MAX_TRY = 3;                    // 同一章最多试 3 次（跨批次），还不行才算失败
+
+// 这几类错是「书源站/网络抽风」，过会儿可能就好；404/解析不到就别白试
+const RETRIABLE_ERR = /HTTP 5\d\d|HTTP 429|timeout|timed out|abort|network|fetch failed|connection|超时|连不上|抽风/i;
+function retriableErr(e) {
+  return RETRIABLE_ERR.test(String((e && e.message) || e || ""));
+}
 
 function jobProgress(job) {
-  return `📥 下载中《${job.name}》… ${job.idx}/${job.total} 章` + (job.fail.length ? `（失败 ${job.fail.length}）` : "");
+  const pend = (job.retry && job.retry.length) || 0;
+  return `📥 下载中《${job.name}》… ${job.idx}/${job.total} 章`
+    + (job.fail.length ? `（失败 ${job.fail.length}）` : "")
+    + (pend ? `（待重试 ${pend}）` : "");
 }
 
 async function startDownload(env, chat, mid) {
@@ -370,6 +381,9 @@ async function startDownload(env, chat, mid) {
     curSize: 0,
     ok: 0,
     fail: [],
+    retry: [],
+    ftries: {},
+    coolUntil: 0,
     msgId: 0,
     started: Date.now(),
     done: false,
@@ -387,6 +401,13 @@ async function pumpJob(env, chat, opts = {}) {
   let job;
   try { job = JSON.parse(raw); } catch { return; }
   if (job.done) return;
+
+  // 兼容老版本存下来的作业：补上重试队列 / 计数 / 冷却字段
+  if (!Array.isArray(job.retry)) job.retry = [];
+  if (!job.ftries || typeof job.ftries !== "object") job.ftries = {};
+  if (!Array.isArray(job.fail)) job.fail = [];
+  // 书源站刚判过「抽风」，冷却没到就先不动（手动点「继续下载」用 force 跳过）
+  if (!opts.force && job.coolUntil && job.coolUntil > Date.now()) return;
 
   const srcs = await loadSources(env);
   const src = srcs.find(s => s.idx === job.srcIdx);
@@ -420,17 +441,41 @@ async function pumpJob(env, chat, opts = {}) {
   }
 
   // 2) 抓正文（一章一次，每章最多 3 页）
-  while (!job.tocQueue.length && job.idx < job.chapters.length && used + 6 <= reqBudget && Date.now() < deadline - 3000) {
-    const ch = job.chapters[job.idx];
+  //    失败不直接判死：书源抽风的错进重试队列（跨批次最多试 3 次）；
+  //    连着几章都挂说明书源站在抽风，直接歇 10 分钟，别把剩下的章节一次性全划成失败。
+  let cf = 0;         // 连续失败次数
+  let cooled = false; // 本批是否因为书源抽风而暂停
+  while (!job.tocQueue.length && (job.idx < job.chapters.length || job.retry.length) && used + 6 <= reqBudget && Date.now() < deadline - 3000) {
+    const fromRetry = job.idx >= job.chapters.length;
+    const ci = fromRetry ? job.retry[0] : job.idx;
+    if (ci === undefined) break;
+    if (fromRetry) job.retry.shift(); else job.idx++;
+    const ch = job.chapters[ci];
+    if (!ch) continue;
     used += 6;  // 一章最多 3 页、每页最多重试 1 次 = 6 个子请求
     try {
       const t = await loadContent(src, ch.u, { budgetMs: 12000 });
       pieces.push(`\n\n${ch.t}\n\n${t}`);
       job.ok++;
+      delete job.ftries[ci];
+      cf = 0;
     } catch (e) {
-      job.fail.push(`${ch.t}（${friendlyErr(e)}）`);
+      cf++;
+      const msg = friendlyErr(e);
+      const n = (job.ftries[ci] || 0) + 1;
+      if (!retriableErr(e) || n >= MAX_TRY) {
+        delete job.ftries[ci];
+        job.fail.push({ i: ci, t: ch.t, e: msg });
+      } else {
+        job.ftries[ci] = n;
+        job.retry.push(ci);
+      }
+      if (cf >= 3) {
+        job.coolUntil = Date.now() + COOL_MS;
+        cooled = true;
+        break;
+      }
     }
-    job.idx++;
   }
 
   // 3) 文本分段落 KV（每段 ~10 万字，避免末尾一次读太多）
@@ -443,11 +488,13 @@ async function pumpJob(env, chat, opts = {}) {
     if (txt.length > 100000) { job.curPart++; job.curSize = 0; }
   }
 
-  const doneAll = !job.tocQueue.length && job.idx >= job.chapters.length;
+  const doneAll = !job.tocQueue.length && job.idx >= job.chapters.length && !job.retry.length;
 
   if (!doneAll) {
     await env.BOOKS.put(key, JSON.stringify(job), { expirationTtl: JOB_TTL });
-    const txt = jobProgress(job) + `\n剩下的会自动接着下（每分钟一批），也可以点按钮马上继续。`;
+    const txt = jobProgress(job) + (cooled
+      ? `\n书源站这会儿在抽风（连续几章都打不开），先歇 10 分钟，到点会自动接着下；也可以点按钮马上再试。`
+      : `\n剩下的会自动接着下（每分钟一批），也可以点按钮马上继续。`);
     if (job.msgId) {
       const r = await edit(env, chat, job.msgId, txt, [[{ text: "▶ 继续下载", callback_data: "dp:0" }]]).catch(() => null);
       if (!(r && r.ok)) await send(env, chat, txt, [[{ text: "▶ 继续下载", callback_data: "dp:0" }]]).catch(() => null);
@@ -462,16 +509,28 @@ async function pumpJob(env, chat, opts = {}) {
   let body = "";
   for (let i = 0; i < parts; i++) body += (await env.BOOKS.get(`jp:${chat}:${i}`)) || "";
   let text = `《${job.name}》\n` + (job.srcName ? `来源：${job.srcName}\n` : "") + body.replace(/^\n+/, "");
-  if (job.fail.length) text += `\n\n【未取到的章节】\n` + job.fail.slice(0, 30).join("\n");
+  const failLines = job.fail.map(f => (typeof f === "string" ? f : `${f.t}（${f.e}）`));
+  if (failLines.length) text += `\n\n【未取到的章节】\n` + failLines.slice(0, 30).join("\n") + (failLines.length > 30 ? `\n…等共 ${failLines.length} 章` : "");
 
-  await sendDoc(env, chat, job.name + ".txt", text);
+  await sendDoc(env, chat, job.name + (job.suffix || "") + ".txt", text);
   const doneMsg = `✅《${job.name}》下载完成：成功 ${job.ok}/${job.total} 章` + (job.fail.length ? `，失败 ${job.fail.length} 章` : "") + `，TXT 上面发你了。`;
-  if (job.msgId) await editOrSend(env, chat, job.msgId, doneMsg);
-  else await send(env, chat, doneMsg);
+  job.done = true;
+  if (job.fail.length) {
+    // 有失败的章节就别把作业删了，留个按钮让用户过会儿还能补
+    job.retry = [];
+    job.coolUntil = 0;
+    await env.BOOKS.put(key, JSON.stringify(job), { expirationTtl: JOB_TTL });
+    const kb = [[{ text: "🔄 重试失败章节", callback_data: "dr:0" }]];
+    const m2 = doneMsg + `\n失败的章节可以点下面按钮再补一次。`;
+    if (job.msgId) await editOrSend(env, chat, job.msgId, m2, kb);
+    else await send(env, chat, m2, kb);
+  } else {
+    if (job.msgId) await editOrSend(env, chat, job.msgId, doneMsg);
+    else await send(env, chat, doneMsg);
+    try { await env.BOOKS.delete(key); } catch {}
+  }
 
   for (let i = 0; i < parts; i++) { try { await env.BOOKS.delete(`jp:${chat}:${i}`); } catch {} }
-  job.done = true;
-  try { await env.BOOKS.delete(key); } catch {}
 }
 
 // ============================ 公版书源 ============================
@@ -565,7 +624,29 @@ async function handleCb(cb, env) {
       return await edit(env, chat, mid, v.text, v.kb);
     }
     if (tag === "db") return await startDownload(env, chat, mid);
-    if (tag === "dp") return await pumpJob(env, chat, { reqBudget: 42, timeBudget: 15000 });
+    if (tag === "dp") return await pumpJob(env, chat, { reqBudget: 42, timeBudget: 15000, force: true });
+    if (tag === "dr") {
+      const old = await kvGet(env, jobKey(chat));
+      if (!old || !old.fail || !old.fail.length) return send(env, chat, "没有要重试的章节，重新下载整本试试。");
+      const chs = [];
+      for (const f of old.fail) {
+        let ch = null;
+        if (f && typeof f === "object") ch = old.chapters && old.chapters[f.i];
+        else if (typeof f === "string" && old.chapters) ch = old.chapters.find(c => f.startsWith(c.t + "（"));
+        if (ch && !chs.some(x => x.u === ch.u)) chs.push(ch);
+      }
+      if (!chs.length) return send(env, chat, "失败的章节找不到了，重新下载整本试试。");
+      const job = {
+        chat, name: old.name, srcName: old.srcName, srcIdx: old.srcIdx, suffix: "_补章",
+        chapters: chs, total: chs.length, idx: 0, tocQueue: [], tocSeen: [],
+        curPart: 0, curSize: 0, ok: 0, fail: [], retry: [], ftries: {}, coolUntil: 0,
+        msgId: 0, started: Date.now(), done: false,
+      };
+      const tip = await send(env, chat, `🔄 重试《${job.name}》失败的 ${job.total} 章…`).catch(() => null);
+      job.msgId = msgIdOf(tip);
+      await env.BOOKS.put(jobKey(chat), JSON.stringify(job), { expirationTtl: JOB_TTL });
+      return await pumpJob(env, chat, { reqBudget: 42, timeBudget: 15000, force: true });
+    }
     if (tag === "oc") return await readChapter(env, chat, parseInt(arg, 10) || 0, false);
     if (tag === "od") return await readChapter(env, chat, parseInt(arg, 10) || 0, true);
     if (tag === "ext") {
