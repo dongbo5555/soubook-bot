@@ -1,0 +1,11 @@
+name = "soubook-bot"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = false
+
+[[kv_namespaces]]
+binding = "BOOKS"
+id = "2f5acb3cd4574abd81bd7f1854ca584b"
+
+[vars]
+ADMIN_IDS = "7930839888"
