@@ -145,11 +145,16 @@ export function parseHtml(src) {
 
 // ---- DOM 辅助 ----
 
+const BLOCK_TAGS = new Set(["p", "div", "section", "article", "li", "dd", "dt", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre"]);
+
 function pushAllText(node, out) {
   if (node.text !== undefined) { out.push(node.text); return; }
   if (RAW_TEXT.has(node.tag)) return;
   if (node.tag === "br") { out.push("\n"); return; }
+  const block = BLOCK_TAGS.has(node.tag);
+  if (block) out.push("\n");
   for (const c of node.children) pushAllText(c, out);
+  if (block) out.push("\n");
 }
 
 export function textOf(node) {
@@ -201,7 +206,272 @@ export function attrOf(node, name) {
 
 export function htmlToText(frag) {
   const doc = parseHtml(String(frag || ""));
-  return textOf(doc);
+  return textOf(doc).replace(/\u00a0/g, " ").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+// ============================ 轻量快速提取（不建 DOM） ============================
+// 免费版 Worker 每次请求只有 10ms CPU。整页建 DOM 树在几十上百 KB 的目录页上会把 CPU 吃光，
+// 后台任务被直接掐断（用户点开书就再没下文）。这里直接按选择器扫字符串，省掉建树这一步。
+
+export function slimHtml(html) {
+  return String(html || "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "");
+}
+
+function parseSimpleSelector(text) {
+  let s = String(text || "").trim();
+  if (!s) return null;
+  if (s.startsWith("class.")) s = "." + s.slice(6);
+  else if (s.startsWith("id.")) s = "#" + s.slice(3);
+  else if (s.startsWith("tag.")) s = s.slice(4);
+  const sel = { tag: null, id: null, cls: [], attr: null };
+  const re = /^(?:([a-zA-Z][\w:-]*|\*))|^#([\w-]+)|^\.([\w-]+)|^\[([^\]]+)\]/;
+  let i = 0;
+  while (i < s.length) {
+    const m = re.exec(s.slice(i));
+    if (!m) return null;
+    if (m[1]) { if (sel.tag) return null; sel.tag = m[1].toLowerCase(); }
+    else if (m[2]) sel.id = m[2];
+    else if (m[3]) sel.cls.push(m[3]);
+    else if (m[4]) {
+      const am = /^([\w:-]+)\s*(?:([~|^$*]?=)\s*(.*))?$/.exec(m[4].trim());
+      if (!am) return null;
+      let v = (am[3] || "").trim();
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+      sel.attr = [am[1].toLowerCase(), am[2] || "", v];
+    }
+    i += m[0].length;
+  }
+  return (sel.tag || sel.id !== null || sel.cls.length || sel.attr) ? sel : null;
+}
+
+const RE_CACHE = new Map();
+function reCached(key, src, flags) {
+  let r = RE_CACHE.get(key);
+  if (!r) {
+    r = new RegExp(src, flags);
+    if (RE_CACHE.size > 300) RE_CACHE.clear();
+    RE_CACHE.set(key, r);
+  }
+  return r;
+}
+
+function getAttr(attrsText, name) {
+  const nm = String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = reCached("a|" + nm, "(?:^|\\s)" + nm + "\\s*=\\s*(\"([^\"]*)\"|'([^']*)'|([^\\s>]+))", "i");
+  const m = re.exec(attrsText);
+  if (!m) return null;
+  const v = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : m[4]);
+  return decodeEntities(v || "");
+}
+
+function hasAttr(attrsText, name) {
+  const nm = String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = reCached("h|" + nm, "(?:^|\\s)" + nm + "(?=[\\s/>]|$)", "i");
+  return re.test(attrsText);
+}
+
+function attrsMatch(sel, attrsText) {
+  if (sel.id !== null) {
+    const v = getAttr(attrsText, "id");
+    if (v !== sel.id) return false;
+  }
+  if (sel.cls.length) {
+    const v = getAttr(attrsText, "class") || "";
+    const list = v.split(/\s+/);
+    for (const c of sel.cls) if (!list.includes(c)) return false;
+  }
+  if (sel.attr) {
+    const [name, op, val] = sel.attr;
+    const v = getAttr(attrsText, name);
+    if (!op) { if (v === null) return false; }
+    else {
+      if (v === null) return false;
+      if (op === "=" && v !== val) return false;
+      else if (op === "^=" && !v.startsWith(val)) return false;
+      else if (op === "$=" && !v.endsWith(val)) return false;
+      else if (op === "*=" && !v.includes(val)) return false;
+      else if (op === "~=" && !v.split(/\s+/).includes(val)) return false;
+    }
+  }
+  return true;
+}
+
+// 返回匹配元素的内部 HTML / 起始标签属性文本（不建树，直接扫字符串）
+function findAllElements(html, sel, limit = 64) {
+  if (!sel || typeof html !== "string" || !html) return [];
+  const tagName = sel.tag && sel.tag !== "*" ? sel.tag : null;
+  const openRe = tagName
+    ? new RegExp("<" + tagName + "\\b([^>]*)>", "gi")
+    : /<([a-zA-Z][\w:-]*)([^>]*)>/g;
+  const out = [];
+  let m;
+  while ((m = openRe.exec(html))) {
+    const tag = tagName || m[1].toLowerCase();
+    const attrsText = tagName ? m[1] : m[2];
+    if (!attrsMatch(sel, attrsText)) continue;
+    const openEnd = m.index + m[0].length;
+    const selfClose = /\/\s*>$/.test(m[0]);
+    let inner = "", end = openEnd;
+    if (!VOID_TAGS.has(tag) && !selfClose) {
+      const closeRe = new RegExp("<(/?)" + tag + "\\b[^>]*>", "gi");
+      closeRe.lastIndex = openEnd;
+      let depth = 1, cm;
+      while ((cm = closeRe.exec(html))) {
+        if (cm[1] === "/") depth--;
+        else if (!/\/\s*>$/.test(cm[0])) depth++;
+        if (depth === 0) { inner = html.slice(openEnd, cm.index); end = cm.index + cm[0].length; break; }
+      }
+      if (depth !== 0) { inner = html.slice(openEnd); end = html.length; }
+    }
+    out.push({ inner, attrsText, start: m.index, end });
+    if (out.length >= limit) break;
+    openRe.lastIndex = end;
+  }
+  return out;
+}
+
+function elText(frag) {
+  return decodeEntities(String(frag || "").replace(/<[^>]*>/g, "")).replace(/\s+/g, " ").trim();
+}
+
+const FAST_ACCESSORS = new Set([
+  "text", "textNodes", "ownText", "html", "href", "src", "content", "onclick",
+  "value", "title", "alt", "data-original", "_src", "data-src", "srcset",
+  "name", "class", "id", "property", "poster", "data-url",
+]);
+
+// 把「选择器@选择器@访问器」的简单规则直接扫出来；规则太复杂（正则/JS/多分支）返回 null 交给 DOM 兜底
+export function fastExtractValues(html, rule) {
+  const r = String(rule || "").trim();
+  if (!r || /##|\|\||&&|@js:|<js>|,/.test(r)) return null;
+  const parts = r.split("@").map(x => x.trim()).filter(Boolean);
+  if (!parts.length) return null;
+  let acc = null;
+  if (FAST_ACCESSORS.has(parts[parts.length - 1])) acc = parts.pop();
+  if (!parts.length) return null;
+  const chain = [];
+  for (const p of parts) for (const t of p.split(/\s+/).filter(Boolean)) chain.push(t);
+  if (chain.length > 2) return null;
+  let els;
+  if (chain.length === 1) {
+    const sel = parseSimpleSelector(chain[0]);
+    if (!sel) return null;
+    els = findAllElements(html, sel, 32);
+  } else {
+    const c1 = parseSimpleSelector(chain[0]);
+    const c2 = parseSimpleSelector(chain[1]);
+    if (!c1 || !c2) return null;
+    const box = findAllElements(html, c1, 1)[0];
+    if (!box) return [];
+    els = findAllElements(box.inner, c2, 8);
+  }
+  const out = [];
+  for (const el of els) {
+    if (!acc) { out.push(el.inner); continue; }
+    if (acc === "text") out.push(elText(el.inner));
+    else if (acc === "html") out.push(el.inner);
+    else if (acc === "textNodes" || acc === "ownText") return null;
+    else out.push(getAttr(el.attrsText, acc) || "");
+  }
+  return out.filter(x => x && String(x).trim());
+}
+
+// 章节列表：.catalog_ls@li@a / .book_list2 li a 这类「容器 条目 链接」写法
+export function fastChapterPairs(html, listRule) {
+  const r = String(listRule || "").trim();
+  if (!r || /##|\|\||&&|@js:|<js>|,/.test(r)) return null;
+  const chain = [];
+  for (const p of r.split("@")) for (const t of p.trim().split(/\s+/).filter(Boolean)) chain.push(t);
+  if (chain.length < 2) return null;
+  const contSel = parseSimpleSelector(chain[0]);
+  const itemSel = parseSimpleSelector(chain[1]);
+  const linkSel = parseSimpleSelector(chain[2] || chain[1]);
+  if (!contSel || !itemSel || !linkSel) return null;
+  const cont = findAllElements(html, contSel, 1)[0];
+  if (!cont) return [];
+  const inner = cont.inner;
+  const out = [];
+  const linkTag = linkSel.tag && linkSel.tag !== "*" ? linkSel.tag : "a";
+  const anchorSrc = "<" + linkTag + "\\b([^>]*)>([\\s\\S]*?)<\\/" + linkTag + "\\s*>";
+  if (!itemSel.tag || itemSel.tag === "*") {
+    const are = new RegExp(anchorSrc, "gi");
+    let am;
+    while ((am = are.exec(inner))) {
+      const href = getAttr(am[1], "href");
+      if (href) out.push({ href, text: elText(am[2]) });
+      if (out.length >= 3000) break;
+    }
+    return out;
+  }
+  const itemTag = itemSel.tag;
+  const itemRe = new RegExp("<" + itemTag + "\\b([^>]*)>([\\s\\S]*?)<\\/" + itemTag + "\\s*>", "gi");
+  const needCheck = !!(itemSel.cls.length || itemSel.id !== null || itemSel.attr);
+  const constrained = !!(linkSel.cls.length || linkSel.id !== null || linkSel.attr);
+  const are = new RegExp(anchorSrc, "i");
+  let im;
+  while ((im = itemRe.exec(inner))) {
+    if (needCheck && !attrsMatch(itemSel, im[1])) continue;
+    const body = im[2];
+    if (constrained) {
+      const a = findAllElements(body, linkSel, 1)[0];
+      if (!a) continue;
+      const href = getAttr(a.attrsText, "href");
+      if (href) out.push({ href, text: elText(a.inner) });
+    } else {
+      are.lastIndex = 0;
+      const am = are.exec(body);
+      if (!am) continue;
+      const href = getAttr(am[1], "href");
+      if (href) out.push({ href, text: elText(am[2]) });
+    }
+    if (out.length >= 3000) break;
+  }
+  return out;
+}
+
+function fastBuildChapters(src, pairs) {
+  const chNameRule = ruleOf(src, "ruleToc", "chapterName").trim();
+  const chUrlRule = ruleOf(src, "ruleToc", "chapterUrl").trim();
+  if (chUrlRule && chUrlRule !== "href") return null;
+  if (/@|\|\||&&/.test(chNameRule)) return null;
+  const chapters = [];
+  const seen = new Set();
+  for (const p of pairs) {
+    let t = p.text;
+    if (chNameRule.includes("##")) t = applyTextRegex(t, chNameRule);
+    t = cleanTitle(t);
+    if (!t || !p.href) continue;
+    const ua = absUrl(src.base, p.href);
+    if (!/^https?:\/\//i.test(ua)) continue;
+    if (seen.has(ua)) continue;
+    seen.add(ua);
+    chapters.push({ t, u: ua });
+  }
+  return chapters;
+}
+
+async function fastLoadToc(src, page, bookUrl) {
+  const tocRule = ruleOf(src, "ruleBookInfo", "tocUrl").trim();
+  let tocHtml = page, switched = false;
+  if (tocRule) {
+    const links = fastExtractValues(page, tocRule);
+    if (!links || !links.length) return null;
+    const u = absUrl(src.base, links[0]);
+    if (u && u !== bookUrl && /^https?:\/\//i.test(u)) {
+      tocHtml = slimHtml(await httpGet(src, u, 15000));
+      switched = true;
+    }
+  }
+  const listRule = ruleOf(src, "ruleToc", "chapterList").trim();
+  let pairs = fastChapterPairs(tocHtml, listRule);
+  if ((!pairs || !pairs.length) && switched) pairs = fastChapterPairs(page, listRule);
+  if (!pairs || !pairs.length) return null;
+  const chapters = fastBuildChapters(src, pairs);
+  if (!chapters || !chapters.length) return null;
+  return { chapters, name: "", author: "", intro: "", kind: "", latest: "" };
 }
 
 // ============================ CSS 选择器 ============================
@@ -507,7 +777,7 @@ function evalBody(root, body) {
 function applyRegexOne(text, re, repl) {
   if (!re) return text;
   try {
-    const r = new RegExp(re, "g");
+    const r = reCached("r|" + re, re, "g");
     return (repl === null || repl === undefined) ? text.replace(r, "") : text.replace(r, repl);
   } catch {
     return text;
@@ -667,6 +937,10 @@ export function absUrl(base, link) {
   if (l.startsWith("//")) {
     try { return new URL(base).protocol + l; } catch { return ""; }
   }
+  if (l.startsWith("/")) {
+    const m = /^(https?:\/\/[^/]+)/i.exec(base);
+    if (m) return m[1] + l;
+  }
   try { return new URL(l, base).href; } catch { return ""; }
 }
 
@@ -778,7 +1052,7 @@ export async function searchSource(src, kw, timeoutMs = 4500) {
   const page = src.search.method === "POST"
     ? await httpPost(src, url, fillStr(src.search.body || "", key, 1), timeoutMs)
     : await httpGet(src, url, timeoutMs);
-  const doc = parseHtml(page);
+  const doc = parseHtml(slimHtml(page));
 
   const listRule = ruleOf(src, "ruleSearch", "bookList");
   const listSel = listRule.split("&&")[0].trim();
@@ -852,7 +1126,14 @@ export async function searchAll(sources, kw, perSource = 6, opts = {}) {
 // ============================ 目录 ============================
 
 export async function loadToc(src, bookUrl) {
-  const page = await httpGet(src, bookUrl, 15000);
+  const page = slimHtml(await httpGet(src, bookUrl, 15000));
+
+  // 快速通道：不建整页 DOM，直接扫字符串（免费版 Worker CPU 只有 10ms，目录页 100KB 建树会超时被掐）
+  try {
+    const fast = await fastLoadToc(src, page, bookUrl);
+    if (fast) return fast;
+  } catch {}
+
   const doc = parseHtml(page);
 
   const bname = evalJoin(doc, ruleOf(src, "ruleBookInfo", "name"), " ");
@@ -921,10 +1202,15 @@ export async function loadContent(src, url) {
   const seenUrls = [];
 
   for (let hop = 0; hop < 5; hop++) {
-    const page = await httpGet(src, curUrl, 15000);
-    const doc = parseHtml(page);
+    const page = slimHtml(await httpGet(src, curUrl, 15000));
     const contentRule = ruleOf(src, "ruleContent", "content");
-    const vals = evalRule(doc, contentRule);
+    let vals = null;
+    try { vals = fastExtractValues(page, contentRule); } catch { vals = null; }
+    let doc = null;
+    if (!vals || !vals.length) {
+      doc = parseHtml(page);
+      vals = evalRule(doc, contentRule);
+    }
     if (!vals.length) {
       if (hop === 0) throw new Error("没解析出正文（这个书源可能失效了）");
       break;
@@ -947,6 +1233,7 @@ export async function loadContent(src, url) {
     if (!totalPages || seenPage >= totalPages) break;
     const nextRule = ruleOf(src, "ruleContent", "nextContentUrl");
     if (!nextRule.trim()) break;
+    if (!doc) doc = parseHtml(page);
     const links = evalRule(doc, nextRule);
     if (!links.length) break;
     const next = absUrl(src.base, links[0]);
