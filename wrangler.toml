@@ -5,7 +5,7 @@ compatibility_date = "2025-01-01"
 # KV 命名空间：存本地书库、搜索结果/目录缓存、书源
 [[kv_namespaces]]
 binding = "BOOKS"
-id = "填你的KV命名空间ID"
+id = "2f5acb3cd4574abd81bd7f1854ca584b"
 
 [vars]
 # 管理员 Telegram 数字 ID，多个用英文逗号隔开
