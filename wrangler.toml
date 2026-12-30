@@ -9,3 +9,9 @@ id = "2f5acb3cd4574abd81bd7f1854ca584b"
 
 [vars]
 ADMIN_IDS = "7930839888"
+# 免费版 Worker CPU 很小，一次搜索只解析几个源（1-4，默认 3）
+SEARCH_MAX = "3"
+
+# 每分钟扫一次：把没下完的整本下载接着下（免费版一次只能干一点）
+[triggers]
+crons = ["* * * * *"]
