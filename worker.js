@@ -2,7 +2,7 @@
 // 在线：Legado 书源（搜书 / 目录 / 在线阅读）
 // 本地：KV 书库（管理员发 .txt 入库）+ 公版书源（维基文库 / 古登堡 / IA）
 
-import { normalizeSources, searchAll, loadToc, loadContent, htmlToText } from "./source.js";
+import { normalizeSources, searchAll, searchSource, loadToc, loadContent, htmlToText } from "./source.js";
 import { BUILTIN_SOURCES } from "./sources-data.js";
 
 const ADMIN = (env) => (env.ADMIN_IDS || "").split(",").map(s => parseInt(s.trim(), 10)).filter(Boolean);
@@ -173,19 +173,50 @@ function resultView(q, page) {
   return { text: `🔍《${q.kw}》搜到 ${total} 本（第 ${page + 1}/${pages} 页）\n点书名看简介和目录：`, kb: rows };
 }
 
-async function onlineSearch(env, chat, kw) {
-  const sources = await loadSources(env);
-  if (!sources.length) { await send(env, chat, "还没加载书源。"); return; }
-  const tip = await send(env, chat, `🔍 正在搜《${kw}》…（${sources.length} 个书源）`);
-  let books = [];
-  try { books = await searchAll(sources, kw, 6); } catch { books = []; }
-  if (!books.length) {
-    await edit(env, chat, tip.message_id, `书源里没搜到《${kw}》。换个关键词试试。`);
-    return;
+// 免费版 Worker 每次请求只有 10ms CPU：一次解析二十来个搜索页肯定超，整个任务会被云端掐掉。
+// 所以默认只挑实测能用的几个源（按优先级），源数可以在 wrangler.toml 里用 SEARCH_MAX 调。
+const PREFERRED_SRC = ["阅友", "小说p", "去看小说", "滋滋", "第九中文", "E眼", "奇人", "一流书院", "永远的神"];
+function pickSources(env, sources) {
+  let max = parseInt((env && env.SEARCH_MAX) || "3", 10);
+  if (!Number.isFinite(max) || max < 1) max = 3;
+  max = Math.min(max, sources.length);
+  const picked = [];
+  for (const kw of PREFERRED_SRC) {
+    if (picked.length >= max) break;
+    const s = sources.find(x => x.name.includes(kw) && !picked.includes(x));
+    if (s) picked.push(s);
   }
-  await kvPut(env, "q:" + chat, { kw, books, page: 0 });
-  const v = resultView({ kw, books }, 0);
-  await edit(env, chat, tip.message_id, v.text, v.kb);
+  for (const s of sources) { if (picked.length >= max) break; if (!picked.includes(s)) picked.push(s); }
+  return picked;
+}
+
+async function onlineSearch(env, chat, kw) {
+  let sources = [];
+  try { sources = pickSources(env, await loadSources(env)); } catch (e) { console.log("loadSources err", (e && e.message) || e); }
+  if (!sources.length) { await send(env, chat, "还没加载书源。"); return; }
+
+  let tip = null;
+  try { tip = await send(env, chat, `🔍 正在搜《${kw}》…（${sources.length} 个书源）`); } catch {}
+  const mid = tip && tip.message_id;
+
+  let books = [];
+  try {
+    books = await searchAll(sources, kw, 6, { maxSources: sources.length, timeoutMs: 4500, deadlineMs: 7000 });
+  } catch (e) { console.log("search err", (e && e.stack) || e); books = []; }
+
+  let v;
+  if (!books.length) {
+    v = { text: `没搜到《${kw}》。可能是书源这会儿抽风，换个关键词或过一会儿再试。`, kb: null };
+  } else {
+    try { await kvPut(env, "q:" + chat, { kw, books, page: 0 }); } catch (e) { console.log("kvPut q err", (e && e.message) || e); }
+    v = resultView({ kw, books }, 0);
+  }
+
+  if (mid) {
+    const r = await edit(env, chat, mid, v.text, v.kb).catch(() => null);
+    if (r && (r.ok || /not modified/i.test(r.description || ""))) return;
+  }
+  await send(env, chat, v.text, v.kb);
 }
 
 function tocView(st, page) {
@@ -423,6 +454,7 @@ async function handleUpdate(u, env) {
     return send(env, chat,
       "📚 发书名关键词 → 搜在线书源，点书名看简介和目录，点章节在线阅读\n" +
       "/src 关键词 只搜在线书源\n" +
+      "/test 书源名 关键词 单测某个书源\n" +
       "/random 书库随机一本\n" +
       "/ws 关键词 维基文库 · /gb 关键词 古登堡 · /ia 关键词 IA 中文书库\n" +
       "/me 看自己 ID\n" +
@@ -472,6 +504,23 @@ async function handleUpdate(u, env) {
   if (cmd === "/src") {
     if (!arg) return send(env, chat, "用法：/src 书名");
     return await onlineSearch(env, chat, arg);
+  }
+  if (cmd === "/test") {
+    // 一次只测一个源（不超免费版 CPU 预算）：/test 阅友 仙逆
+    const sp2 = arg.search(/\s/);
+    if (sp2 < 0) return send(env, chat, "用法：/test 书源名片段 关键词");
+    const who = arg.slice(0, sp2), kw2 = arg.slice(sp2 + 1).trim();
+    const all = await loadSources(env);
+    const one = all.find(x => x.name.includes(who));
+    if (!one) return send(env, chat, "没找到这个书源，发 /sources 看列表。");
+    const t0 = Date.now();
+    let list = [], err = "";
+    try { list = await searchSource(one, kw2, 4500); } catch (e) { err = (e && e.message) || "失败"; }
+    const msg = err
+      ? `【${one.name}】失败：${err}（${Date.now() - t0}ms）`
+      : `【${one.name}】${Date.now() - t0}ms，搜到 ${list.length} 条` +
+        (list.length ? "\n" + list.slice(0, 3).map(b => "· " + b.name + (b.author ? " " + b.author : "")).join("\n") : "");
+    return send(env, chat, msg);
   }
   if (cmd === "/ws") return await wsSearch(env, chat, arg);
   if (cmd === "/gb") return await gbSearch(env, chat, arg);

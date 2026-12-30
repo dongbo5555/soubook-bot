@@ -698,11 +698,43 @@ function timeoutSignal(ms) {
   return undefined;
 }
 
+// 页面只读前 MAX_BODY_BYTES 字节：搜索页一般 20KB 左右，多出来的大多是广告和脚本，
+// 免费版 Worker 的 CPU 很紧，少解析就是少挨掐。
+const MAX_BODY_BYTES = 200 * 1024;
+
+async function readBodyCapped(res, cap = MAX_BODY_BYTES) {
+  if (!res.body) {
+    const b = await res.arrayBuffer();
+    return b.byteLength > cap ? new Uint8Array(b, 0, cap) : new Uint8Array(b);
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const r = await reader.read();
+    if (r.done) break;
+    const v = r.value;
+    if (total + v.byteLength > cap) {
+      chunks.push(v.subarray(0, cap - total));
+      total = cap;
+      try { await reader.cancel(); } catch {}
+      break;
+    }
+    chunks.push(v); total += v.byteLength;
+    if (total >= cap) { try { await reader.cancel(); } catch {} break; }
+  }
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
+}
+
 async function httpGet(src, url, timeoutMs = 12000) {
   const headers = { "user-agent": UA, ...(src.headers || {}) };
   const res = await fetch(url, { headers, redirect: "follow", signal: timeoutSignal(timeoutMs) });
   if (!res.ok) throw new Error("HTTP " + res.status);
-  const buf = await res.arrayBuffer();
+  const buf = await readBodyCapped(res);
   return decodeBody(buf, src.search.charset || "");
 }
 
@@ -710,7 +742,7 @@ async function httpPost(src, url, body, timeoutMs = 12000) {
   const headers = { "user-agent": UA, "content-type": "application/x-www-form-urlencoded", ...(src.headers || {}) };
   const res = await fetch(url, { method: "POST", headers, body, redirect: "follow", signal: timeoutSignal(timeoutMs) });
   if (!res.ok) throw new Error("HTTP " + res.status);
-  const buf = await res.arrayBuffer();
+  const buf = await readBodyCapped(res);
   return decodeBody(buf, src.search.charset || "");
 }
 
@@ -737,15 +769,15 @@ function cleanAuthor(a) {
   return t;
 }
 
-export async function searchSource(src, kw) {
+export async function searchSource(src, kw, timeoutMs = 4500) {
   if (!src || !src.enabled || !src.search.path) return [];
   const key = encodeURIComponent(kw);
   const path = fillStr(src.search.path, key, 1);
   const url = /^https?:/i.test(path) ? path : absUrl(src.base, path);
   if (!/^https?:/i.test(url)) return [];
   const page = src.search.method === "POST"
-    ? await httpPost(src, url, fillStr(src.search.body || "", key, 1), 9000)
-    : await httpGet(src, url, 9000);
+    ? await httpPost(src, url, fillStr(src.search.body || "", key, 1), timeoutMs)
+    : await httpGet(src, url, timeoutMs);
   const doc = parseHtml(page);
 
   const listRule = ruleOf(src, "ruleSearch", "bookList");
@@ -761,7 +793,7 @@ export async function searchSource(src, kw) {
   const rLatest = ruleOf(src, "ruleSearch", "lastChapter");
 
   const out = [];
-  for (const it of items.slice(0, 30)) {
+  for (const it of items.slice(0, 16)) {
     const name = cleanTitle(evalJoin(it, rName, " "));
     if (!name || name.length > 80) continue;
     const link = evalJoin(it, rUrl, "");
@@ -782,9 +814,16 @@ export async function searchSource(src, kw) {
   return out;
 }
 
-export async function searchAll(sources, kw, perSource = 6) {
-  const results = await Promise.all(sources.map(async (s) => {
-    try { return await searchSource(s, kw); } catch { return []; }
+export async function searchAll(sources, kw, perSource = 6, opts = {}) {
+  // 免费版 Worker 每次请求只有 10ms CPU，一次只解析几个源，多的直接不碰
+  const maxSources = Math.max(1, Math.min(sources.length, opts.maxSources || 3));
+  const list = sources.slice(0, maxSources);
+  const perTimeout = opts.timeoutMs || 4500;
+  const deadlineMs = opts.deadlineMs || 7000;
+  const results = await Promise.all(list.map(async (s) => {
+    const run = searchSource(s, kw, perTimeout).catch(() => []);
+    const tm = new Promise(res => setTimeout(() => res([]), deadlineMs));
+    return await Promise.race([run, tm]);
   }));
   let all = [];
   for (const r of results) for (const b of r.slice(0, perSource)) all.push(b);
