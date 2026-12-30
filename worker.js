@@ -2,7 +2,7 @@
 // 在线：Legado 书源（搜书 / 目录 / 在线阅读）
 // 本地：KV 书库（管理员发 .txt 入库）+ 公版书源（维基文库 / 古登堡 / IA）
 
-import { normalizeSources, searchAll, searchSource, loadToc, loadContent, htmlToText } from "./source.js";
+import { normalizeSources, searchAll, searchSource, loadToc, loadTocPage, tocPageUrls, loadContent, htmlToText, friendlyErr } from "./source.js";
 import { BUILTIN_SOURCES } from "./sources-data.js";
 
 const ADMIN = (env) => (env.ADMIN_IDS || "").split(",").map(s => parseInt(s.trim(), 10)).filter(Boolean);
@@ -239,6 +239,7 @@ function tocView(st, page) {
   const pages = Math.max(1, Math.ceil(chapters.length / per));
   page = Math.min(Math.max(page, 0), pages - 1);
   const rows = [];
+  if (page === 0) rows.push([{ text: "📥 下载整本 TXT", callback_data: "db:0" }]);
   chapters.slice(page * per, page * per + per).forEach((c, i) => {
     rows.push([{ text: String(c.t).slice(0, 40), callback_data: "oc:" + (page * per + i) }]);
   });
@@ -267,9 +268,31 @@ async function openBook(env, chat, idx) {
   const mid = msgIdOf(tip);
   let toc;
   try { toc = await loadToc(src, b.url); }
-  catch (e) { await editOrSend(env, chat, mid, `《${b.name}》加载失败：${(e && e.message) || "书源可能失效了"}`); return; }
+  catch (e) { await editOrSend(env, chat, mid, `《${b.name}》加载失败：${friendlyErr(e)}`); return; }
+
+  // 目录分页补全：最多再抓 5 页 / 8 秒，抓不到就先用手上这些
+  try {
+    const seenU = [toc.tocUrl || b.url];
+    const queue = (toc.moreToc || []).slice();
+    const have = new Set(toc.chapters.map(c => c.u));
+    const until = Date.now() + 8000;
+    let pages = 0;
+    while (queue.length && pages < 5 && Date.now() < until) {
+      const u = queue.shift();
+      if (seenU.includes(u)) continue;
+      seenU.push(u);
+      pages++;
+      try {
+        const r = await loadTocPage(src, u, until + 4000);
+        for (const c of r.chapters) if (!have.has(c.u)) { have.add(c.u); toc.chapters.push(c); }
+        for (const m of tocPageUrls(r.html, u)) if (!seenU.includes(m) && !queue.includes(m)) queue.push(m);
+      } catch (e) { console.log("openBook toc page err", (e && e.message) || e); }
+    }
+    toc.moreToc = queue.filter(x => !seenU.includes(x));
+  } catch {}
   const st = {
     book: b, chapters: toc.chapters, page: 0,
+    tocUrl: toc.tocUrl || b.url, moreToc: toc.moreToc || [],
     info: {
       name: toc.name || b.name,
       author: toc.author || b.author || "",
@@ -294,10 +317,10 @@ async function readChapter(env, chat, idx, asFile) {
   if (!asFile) tip = await send(env, chat, `📖 正在读取「${ch.t}」…`).catch(() => null);
   const mid = msgIdOf(tip);
   let text;
-  try { text = await loadContent(src, ch.u); }
+  try { text = await loadContent(src, ch.u, { wantTotal: true }); }
   catch (e) {
-    const msg = `「${ch.t}」没取到正文：${(e && e.message) || "书源可能失效了"}`;
-    await editOrSend(env, chat, mid, msg);
+    const msg = `「${ch.t}」没取到正文：${friendlyErr(e)}\n点下面按钮重试一次。`;
+    await editOrSend(env, chat, mid, msg, [[{ text: "🔄 重新读取", callback_data: "oc:" + idx }]]);
     return;
   }
   if (asFile) {
@@ -312,6 +335,143 @@ async function readChapter(env, chat, idx, asFile) {
     await send(env, chat, `… 本章共 ${text.length} 字，还有 ${parts.length - limit} 段，点下面按钮下载整章 TXT。`);
   }
   await send(env, chat, `《${st.book.name}》· ${ch.t}`, [[{ text: "📥 下载本章 TXT", callback_data: "od:" + idx }]]);
+}
+
+// ============================ 整本下载 ============================
+// 免费版 Worker：一次请求最多 50 个子请求、waitUntil 只有 30 秒，所以整本下载分批发。
+// 每批处理几章 → 存 KV → 进度消息更新；剩下的靠定时任务（cron，每分钟一次）自动续跑，也可点按钮手动续。
+
+const JOB_TTL = 86400;
+const jobKey = (chat) => "job:" + chat;
+
+function jobProgress(job) {
+  return `📥 下载中《${job.name}》… ${job.idx}/${job.total} 章` + (job.fail.length ? `（失败 ${job.fail.length}）` : "");
+}
+
+async function startDownload(env, chat, mid) {
+  const st = await kvGet(env, "t:" + chat);
+  if (!st || !st.chapters || !st.chapters.length) { await send(env, chat, "目录过期了，重新搜一次这本书。"); return; }
+  const old = await kvGet(env, jobKey(chat));
+  if (old && !old.done) {
+    await send(env, chat, `《${old.name}》还在下载中（${old.idx}/${old.total} 章），下完会自动发给你。`);
+    return;
+  }
+  const job = {
+    chat,
+    name: st.book.name,
+    srcName: st.book.srcName || "",
+    srcIdx: st.book.srcIdx,
+    chapters: st.chapters.slice(),
+    total: st.chapters.length,
+    idx: 0,
+    tocQueue: (st.moreToc || []).slice(),
+    tocSeen: [st.tocUrl || ""],
+    curPart: 0,
+    curSize: 0,
+    ok: 0,
+    fail: [],
+    msgId: 0,
+    started: Date.now(),
+    done: false,
+  };
+  const tip = await send(env, chat, `📥 开始下载《${job.name}》… 0/${job.total} 章`).catch(() => null);
+  job.msgId = msgIdOf(tip);
+  await env.BOOKS.put(jobKey(chat), JSON.stringify(job), { expirationTtl: JOB_TTL });
+  await pumpJob(env, chat, { reqBudget: 42, timeBudget: 15000 });
+}
+
+async function pumpJob(env, chat, opts = {}) {
+  const key = jobKey(chat);
+  const raw = await env.BOOKS.get(key);
+  if (!raw) return;
+  let job;
+  try { job = JSON.parse(raw); } catch { return; }
+  if (job.done) return;
+
+  const srcs = await loadSources(env);
+  const src = srcs.find(s => s.idx === job.srcIdx);
+  if (!src) {
+    job.done = true;
+    await env.BOOKS.put(key, JSON.stringify(job), { expirationTtl: JOB_TTL });
+    await send(env, chat, `《${job.name}》的书源不在了，下载停了。`);
+    return;
+  }
+
+  const reqBudget = opts.reqBudget || 42;
+  const timeBudget = opts.timeBudget || 15000;
+  const t0 = Date.now();
+  const deadline = t0 + timeBudget;
+  let used = 0;
+  const pieces = [];
+
+  // 1) 先把目录分页补全（有些站目录分好几页）
+  while (job.tocQueue.length && used + 2 < reqBudget && Date.now() < deadline - 2000) {
+    const u = job.tocQueue.shift();
+    if (job.tocSeen.includes(u)) continue;
+    job.tocSeen.push(u);
+    used++;
+    try {
+      const r = await loadTocPage(src, u, deadline);
+      const have = new Set(job.chapters.map(c => c.u));
+      for (const c of r.chapters) if (!have.has(c.u)) { have.add(c.u); job.chapters.push(c); }
+      for (const m of tocPageUrls(r.html, u)) if (!job.tocSeen.includes(m) && !job.tocQueue.includes(m)) job.tocQueue.push(m);
+      job.total = job.chapters.length;
+    } catch (e) { console.log("toc page err", (e && e.message) || e); }
+  }
+
+  // 2) 抓正文（一章一次，每章最多 3 页）
+  while (!job.tocQueue.length && job.idx < job.chapters.length && used + 6 <= reqBudget && Date.now() < deadline - 3000) {
+    const ch = job.chapters[job.idx];
+    used += 6;  // 一章最多 3 页、每页最多重试 1 次 = 6 个子请求
+    try {
+      const t = await loadContent(src, ch.u, { budgetMs: 12000 });
+      pieces.push(`\n\n${ch.t}\n\n${t}`);
+      job.ok++;
+    } catch (e) {
+      job.fail.push(`${ch.t}（${friendlyErr(e)}）`);
+    }
+    job.idx++;
+  }
+
+  // 3) 文本分段落 KV（每段 ~10 万字，避免末尾一次读太多）
+  if (pieces.length) {
+    const pk = `jp:${chat}:${job.curPart}`;
+    const prev = job.curSize > 0 ? ((await env.BOOKS.get(pk)) || "") : "";
+    const txt = prev + pieces.join("");
+    await env.BOOKS.put(pk, txt, { expirationTtl: JOB_TTL });
+    job.curSize = txt.length;
+    if (txt.length > 100000) { job.curPart++; job.curSize = 0; }
+  }
+
+  const doneAll = !job.tocQueue.length && job.idx >= job.chapters.length;
+
+  if (!doneAll) {
+    await env.BOOKS.put(key, JSON.stringify(job), { expirationTtl: JOB_TTL });
+    const txt = jobProgress(job) + `\n剩下的会自动接着下（每分钟一批），也可以点按钮马上继续。`;
+    if (job.msgId) {
+      const r = await edit(env, chat, job.msgId, txt, [[{ text: "▶ 继续下载", callback_data: "dp:0" }]]).catch(() => null);
+      if (!(r && r.ok)) await send(env, chat, txt, [[{ text: "▶ 继续下载", callback_data: "dp:0" }]]).catch(() => null);
+    } else {
+      await send(env, chat, txt, [[{ text: "▶ 继续下载", callback_data: "dp:0" }]]).catch(() => null);
+    }
+    return;
+  }
+
+  // 4) 收尾：拼成一个 txt 发出去
+  const parts = job.curPart + (job.curSize > 0 ? 1 : 0);
+  let body = "";
+  for (let i = 0; i < parts; i++) body += (await env.BOOKS.get(`jp:${chat}:${i}`)) || "";
+  let text = `《${job.name}》\n` + (job.srcName ? `来源：${job.srcName}\n` : "") + body.replace(/^\n+/, "");
+  if (job.fail.length) text += `\n\n【未取到的章节】\n` + job.fail.slice(0, 30).join("\n");
+
+  await sendDoc(env, chat, job.name + ".txt", text);
+  const doneMsg = `✅《${job.name}》下载完成：成功 ${job.ok}/${job.total} 章` + (job.fail.length ? `，失败 ${job.fail.length} 章` : "") + `，TXT 上面发你了。`;
+  if (job.msgId) await editOrSend(env, chat, job.msgId, doneMsg);
+  else await send(env, chat, doneMsg);
+
+  for (let i = 0; i < parts; i++) { try { await env.BOOKS.delete(`jp:${chat}:${i}`); } catch {} }
+  job.done = true;
+  try { await env.BOOKS.delete(key); } catch {}
 }
 
 // ============================ 公版书源 ============================
@@ -404,6 +564,8 @@ async function handleCb(cb, env) {
       const v = tocView(st, parseInt(arg, 10) || 0);
       return await edit(env, chat, mid, v.text, v.kb);
     }
+    if (tag === "db") return await startDownload(env, chat, mid);
+    if (tag === "dp") return await pumpJob(env, chat, { reqBudget: 42, timeBudget: 15000 });
     if (tag === "oc") return await readChapter(env, chat, parseInt(arg, 10) || 0, false);
     if (tag === "od") return await readChapter(env, chat, parseInt(arg, 10) || 0, true);
     if (tag === "ext") {
@@ -569,5 +731,24 @@ export default {
     if (ctx && ctx.waitUntil) ctx.waitUntil(run());
     else await run();
     return new Response("ok");
+  },
+
+  // 定时任务（wrangler.toml 里的 crons）：把没下完的书接着下
+  async scheduled(event, env, ctx) {
+    const run = async () => {
+      try {
+        const list = await env.BOOKS.list({ prefix: "job:" });
+        const keys = (list.keys || []).map(k => k.name);
+        const perJob = keys.length > 1 ? 21 : 42;
+        for (const name of keys) {
+          const chat = parseInt(name.slice(4), 10);
+          if (!Number.isFinite(chat)) continue;
+          try { await pumpJob(env, chat, { reqBudget: perJob, timeBudget: keys.length > 1 ? 9000 : 15000 }); }
+          catch (e) { console.log("job err", (e && e.message) || e); }
+        }
+      } catch (e) { console.log("cron err", (e && e.message) || e); }
+    };
+    if (ctx && ctx.waitUntil) ctx.waitUntil(run());
+    else await run();
   },
 };

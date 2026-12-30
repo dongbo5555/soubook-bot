@@ -461,7 +461,7 @@ async function fastLoadToc(src, page, bookUrl) {
     if (!links || !links.length) return null;
     const u = absUrl(src.base, links[0]);
     if (u && u !== bookUrl && /^https?:\/\//i.test(u)) {
-      tocHtml = slimHtml(await httpGet(src, u, 15000));
+      tocHtml = slimHtml(await httpGet(src, u, 15000, 2));
       switched = true;
     }
   }
@@ -471,7 +471,7 @@ async function fastLoadToc(src, page, bookUrl) {
   if (!pairs || !pairs.length) return null;
   const chapters = fastBuildChapters(src, pairs);
   if (!chapters || !chapters.length) return null;
-  return { chapters, name: "", author: "", intro: "", kind: "", latest: "" };
+  return { chapters, name: "", author: "", intro: "", kind: "", latest: "", tocHtml, tocUrl: switched ? absUrl(src.base, fastExtractValues(page, tocRule)[0]) : bookUrl };
 }
 
 // ============================ CSS 选择器 ============================
@@ -682,6 +682,12 @@ function walkDescendants(node, fn) {
   }
 }
 
+function isAncestor(a, b) {
+  let p = b && b.parent;
+  while (p) { if (p === a) return true; p = p.parent; }
+  return false;
+}
+
 export function select(root, selector) {
   const groups = splitTopLevel(String(selector || ""), ",");
   const out = [];
@@ -689,6 +695,20 @@ export function select(root, selector) {
   for (const rawGroup of groups) {
     const g = rawGroup.trim();
     if (!g) continue;
+    // Legado 的文本选择器：text.下一 → 文本里含「下一」的元素（nextContentUrl 之类规则在用）
+    if (/^text\./i.test(g)) {
+      let term = g.slice(5).trim();
+      if ((term.startsWith('"') && term.endsWith('"')) || (term.startsWith("'") && term.endsWith("'"))) term = term.slice(1, -1);
+      if (!term) continue;
+      const hits = [];
+      walkDescendants(root, (el) => { if (textOf(el).includes(term)) hits.push(el); });
+      // 只留最内层的命中，别把 body/外层容器也算进去
+      for (const n of hits) {
+        if (hits.some(o => o !== n && isAncestor(n, o))) continue;
+        if (!seen.has(n)) { seen.add(n); out.push(n); }
+      }
+      continue;
+    }
     const toks = tokenizeGroup(g);
     if (!toks.length) continue;
     let cur = [root];
@@ -1004,12 +1024,47 @@ async function readBodyCapped(res, cap = MAX_BODY_BYTES) {
   return out;
 }
 
-async function httpGet(src, url, timeoutMs = 12000) {
-  const headers = { "user-agent": UA, ...(src.headers || {}) };
+async function fetchOnce(src, url, timeoutMs) {
+  const headers = {
+    "user-agent": UA,
+    accept: "text/html,application/xhtml+xml,*/*;q=0.8",
+    ...(src.headers || {}),
+  };
+  if (!headers.referer && !headers.Referer && src.base) headers.referer = src.base + "/";
   const res = await fetch(url, { headers, redirect: "follow", signal: timeoutSignal(timeoutMs) });
   if (!res.ok) throw new Error("HTTP " + res.status);
   const buf = await readBodyCapped(res);
   return decodeBody(buf, src.search.charset || "");
+}
+
+function isRetriable(e) {
+  const m = String((e && e.name) || "") + " " + String((e && e.message) || "");
+  return /abort|timeout|timed out|network|connection|fetch failed|HTTP 5\d\d|HTTP 429/i.test(m);
+}
+
+function flipScheme(u) {
+  if (u.startsWith("http://")) return "https://" + u.slice(7);
+  if (u.startsWith("https://")) return "http://" + u.slice(8);
+  return u;
+}
+
+// 超时/网络抖动重试：第二次换协议再打（有的站 80 端口被拖住、443 就正常）
+async function httpGet(src, url, timeoutMs = 12000, tries = 2, deadline = 0) {
+  let lastErr = null;
+  for (let i = 0; i < tries; i++) {
+    if (deadline && deadline - Date.now() < 1500) break;
+    const left = deadline ? deadline - Date.now() : timeoutMs;
+    const t = Math.max(1500, Math.min(timeoutMs, left));
+    const u = i === 0 ? url : flipScheme(url);
+    try {
+      return await fetchOnce(src, u, t);
+    } catch (e) {
+      lastErr = e;
+      if (i >= tries - 1 || !isRetriable(e)) break;
+      await new Promise(r => setTimeout(r, 300));
+    }
+  }
+  throw lastErr || new Error("timeout");
 }
 
 async function httpPost(src, url, body, timeoutMs = 12000) {
@@ -1126,12 +1181,15 @@ export async function searchAll(sources, kw, perSource = 6, opts = {}) {
 // ============================ 目录 ============================
 
 export async function loadToc(src, bookUrl) {
-  const page = slimHtml(await httpGet(src, bookUrl, 15000));
+  const page = slimHtml(await httpGet(src, bookUrl, 15000, 2));
 
   // 快速通道：不建整页 DOM，直接扫字符串（免费版 Worker CPU 只有 10ms，目录页 100KB 建树会超时被掐）
   try {
     const fast = await fastLoadToc(src, page, bookUrl);
-    if (fast) return fast;
+    if (fast) {
+      fast.moreToc = tocPageUrls(fast.tocHtml || "", fast.tocUrl || bookUrl);
+      return fast;
+    }
   } catch {}
 
   const doc = parseHtml(page);
@@ -1144,13 +1202,20 @@ export async function loadToc(src, bookUrl) {
 
   let tocDoc = doc;
   let tocSwitched = false;
+  let tocHtmlStr = page;
+  let tocUrlUsed = bookUrl;
   const tocRule = ruleOf(src, "ruleBookInfo", "tocUrl");
   if (tocRule.trim()) {
     const links = evalRule(doc, tocRule);
     if (links.length) {
       const u = absUrl(src.base, links[0]);
       if (u && u !== bookUrl && /^https?:\/\//i.test(u)) {
-        try { tocDoc = parseHtml(await httpGet(src, u, 15000)); tocSwitched = true; } catch {}
+        try {
+          tocHtmlStr = slimHtml(await httpGet(src, u, 15000));
+          tocDoc = parseHtml(tocHtmlStr);
+          tocSwitched = true;
+          tocUrlUsed = u;
+        } catch {}
       }
     }
   }
@@ -1179,7 +1244,66 @@ export async function loadToc(src, bookUrl) {
     intro: cleanTitle(intro),
     kind: cleanTitle(kind),
     latest: cleanTitle(latest),
+    tocHtml: tocHtmlStr,
+    tocUrl: tocUrlUsed,
+    moreToc: tocPageUrls(tocHtmlStr, tocUrlUsed),
   };
+}
+
+// 目录分页的其它页地址（index_2.html / page_2.html / 「下一页」）
+export function tocPageUrls(html, curUrl) {
+  const urls = [];
+  const seen = new Set();
+  const add = (href) => {
+    if (!href || /^(javascript:|#|mailto:)/i.test(href)) return;
+    const u = absUrl(curUrl, href);
+    if (!/^https?:\/\//i.test(u)) return;
+    if (u === curUrl || seen.has(u)) return;
+    // 只认同一个目录下的分页链接
+    try {
+      const a = new URL(curUrl), b = new URL(u);
+      const da = a.pathname.replace(/[^/]*$/, ""), db = b.pathname.replace(/[^/]*$/, "");
+      if (da !== db) return;
+    } catch { return; }
+    seen.add(u);
+    urls.push(u);
+  };
+  const re = /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]{0,60}?)<\/a>/gi;
+  let m;
+  while ((m = re.exec(html))) {
+    const href = m[1];
+    const text = m[2].replace(/<[^>]+>/g, "").replace(/&[a-z#0-9]+;/gi, "").trim();
+    if (/(index_|list_|page_|p_)\d+\.html?$/i.test(href) || /^(下一页|下页|下一頁|›|»|>)$/.test(text)) add(href);
+  }
+  if (urls.length > 40) urls.length = 40;
+  return urls;
+}
+
+// 从一页目录 html 里抽章节（整本下载时翻目录页用）
+export function tocChaptersFromHtml(src, html) {
+  const listRule = ruleOf(src, "ruleToc", "chapterList").trim();
+  const pairs = fastChapterPairs(html, listRule);
+  const fast = pairs ? fastBuildChapters(src, pairs) : null;
+  if (fast && fast.length) return fast;
+  const doc = parseHtml(html);
+  const nodes = selectRule(doc, listRule);
+  const chNameRule = ruleOf(src, "ruleToc", "chapterName");
+  const chUrlRule = ruleOf(src, "ruleToc", "chapterUrl");
+  const out = [];
+  for (const n of nodes) {
+    const t = cleanTitle(evalJoin(n, chNameRule, " "));
+    const u = evalJoin(n, chUrlRule, "");
+    if (!t || !u) continue;
+    const ua = absUrl(src.base, u);
+    if (!/^https?:\/\//i.test(ua)) continue;
+    out.push({ t, u: ua });
+  }
+  return out;
+}
+
+export async function loadTocPage(src, url, deadline = 0) {
+  const html = slimHtml(await httpGet(src, url, 12000, 2, deadline));
+  return { chapters: tocChaptersFromHtml(src, html), html };
 }
 
 // ============================ 正文 ============================
@@ -1195,14 +1319,45 @@ function findPageMarker(s) {
   return { cur, tot, start: m.index, end: m.index + m[0].length };
 }
 
-export async function loadContent(src, url) {
+export function friendlyErr(e) {
+  const m = String((e && e.message) || e || "");
+  if (/abort|timeout|timed out/i.test(m)) return "书源响应太慢（超时），重试了还是不行";
+  if (/HTTP 5\d\d/.test(m)) return "书源站返回 " + m.replace(/^.*?(HTTP \d+).*$/, "$1") + "，站点可能在抽风";
+  if (/HTTP 4\d\d/.test(m)) return "书源站返回 " + m.replace(/^.*?(HTTP \d+).*$/, "$1");
+  if (/fetch failed|network|ENOTFOUND|EAI_AGAIN|ECONN|connection/i.test(m)) return "书源连不上（网络或站点问题）";
+  return m || "书源可能失效了";
+}
+
+// 同一个章节分页的地址比较：/82774.html ↔ /82774_2.html ↔ /82774.html?page=2 都算同一章
+function pageStem(u) {
+  try {
+    const x = new URL(u, "http://x/");
+    const p = x.pathname.replace(/(_\d+)?(\.(html?|php|aspx?))?$/i, "");
+    return x.host + p;
+  } catch { return String(u).replace(/[?#].*$/, "").replace(/(_\d+)?(\.(html?|php|aspx?))?$/i, ""); }
+}
+
+// 正文总预算：免费版 Worker 的 waitUntil 只有 30 秒，留点余量
+const CONTENT_BUDGET_MS = 20000;
+
+export async function loadContent(src, url, opts = {}) {
+  const budget = opts.budgetMs || CONTENT_BUDGET_MS;
+  const deadline = Date.now() + budget;
   const out = [];
   let curUrl = url;
   let totalPages = 0, seenPage = 0;
   const seenUrls = [];
 
-  for (let hop = 0; hop < 5; hop++) {
-    const page = slimHtml(await httpGet(src, curUrl, 15000));
+  for (let hop = 0; hop < 6; hop++) {
+    let page;
+    try {
+      const t = hop === 0 ? 13000 : 9000;
+      page = slimHtml(await httpGet(src, curUrl, t, hop === 0 ? 2 : 1, deadline));
+    } catch (e) {
+      // 第一页必须拿到；后面几页拿不到就把已经拿到的先给出去，别整章作废
+      if (out.length) break;
+      throw new Error(friendlyErr(e));
+    }
     const contentRule = ruleOf(src, "ruleContent", "content");
     let vals = null;
     try { vals = fastExtractValues(page, contentRule); } catch { vals = null; }
@@ -1231,6 +1386,7 @@ export async function loadContent(src, url) {
     out.push(part.trim());
 
     if (!totalPages || seenPage >= totalPages) break;
+    if (deadline - Date.now() < 2500) break;
     const nextRule = ruleOf(src, "ruleContent", "nextContentUrl");
     if (!nextRule.trim()) break;
     if (!doc) doc = parseHtml(page);
@@ -1238,11 +1394,16 @@ export async function loadContent(src, url) {
     if (!links.length) break;
     const next = absUrl(src.base, links[0]);
     if (!/^https?:\/\//i.test(next) || next === curUrl || seenUrls.includes(next)) break;
+    // 只跟同一章的分页，别跑到下一章去
+    if (pageStem(next) !== pageStem(url)) break;
     seenUrls.push(curUrl);
     curUrl = next;
   }
 
   const text = out.join("\n").split("\n").map(l => l.trim()).filter(Boolean).join("\n");
   if (!text) throw new Error("正文是空的");
+  if (opts.wantTotal && totalPages && seenPage && seenPage < totalPages) {
+    return text + `\n\n（本章共 ${totalPages} 页，只取到第 ${seenPage} 页）`;
+  }
   return text;
 }
