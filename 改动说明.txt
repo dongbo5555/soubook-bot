@@ -1,3 +1,23 @@
+修「Z-Library 一直 503」（这次只改了 worker.js）
+
+======== 这次的问题 ========
+你配的 ZLIB_COOKIE 里带着浏览器当时留下的 c_token / c_time / bsrv。
+程序自己又算了一个新 c_token 塞进去，两条同名 cookie 一起发，服务器只认前面那条旧的 → 一直 503。
+
+======== 这次改了什么 ========
+1) 程序会自动把 ZLIB_COOKIE 里的 c_token / c_time / bsrv 三项剥掉（这三项由程序自己算、自己带）。
+2) 发 cookie 时把程序算的校验值放前面，登录 cookie 放后面。
+3) /zdiag 的自检行会列出这次发的 cookie 名字（只有名字、没有值），能直接看出有没有重。
+
+======== 你的 ZLIB_COOKIE 建议换成这个干净版（保留你原来的 remix_userkey / remix_userid）========
+siteLanguage=zh; remix_userkey=<你原来的值>; remix_userid=50224137; selectedSiteMode=books
+（就是把 c_token、c_time、bsrv 三截删掉；不删也行，新代码会自动剥）
+
+======== 怎么用 ========
+1) 把 worker.js 覆盖到你的仓库重新部署（zip 里是整个包）。
+2) 发 /zl 古龙 试试。
+3) 还不行就发 /zdiag 古龙，把回的那几行发我。
+
 修 Z-Library 搜索 + 加了自检（这次只改了 worker.js）
 
 ======== 这次改了什么 ========

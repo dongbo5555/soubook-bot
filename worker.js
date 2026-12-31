@@ -567,7 +567,20 @@ let zlibBsrv = "", zlibTok = "", zlibCtime = "0.0264";
 // 配了就用账号的下载额度（匿名每天只有 5 次）
 let zlibUserCookie = "";
 let zlibEnv = null;
-function zlibSetEnv(env) { if (env) zlibEnv = env; if (env && env.ZLIB_COOKIE) zlibUserCookie = String(env.ZLIB_COOKIE); }
+// ZLIB_COOKIE 里如果带了浏览器复制的 c_token / c_time / bsrv（旧的一次性校验值），
+// 和我们新算出来的同名 cookie 一起发出去，服务器会读前面那个旧值 → 一直 503。
+// 这三项由代码自己维护，这里先把它们从用户 cookie 里剥掉。
+function zlibCleanUserCookie(s) {
+  return String(s || "").split(";").map(x => x.trim()).filter(x => {
+    if (!x) return false;
+    const k = x.split("=")[0].trim().toLowerCase();
+    return k !== "c_token" && k !== "c_time" && k !== "bsrv";
+  }).join("; ");
+}
+function zlibSetEnv(env) {
+  if (env) zlibEnv = env;
+  if (env && env.ZLIB_COOKIE) zlibUserCookie = zlibCleanUserCookie(env.ZLIB_COOKIE);
+}
 const zlibSolved = {};
 // 站点目前就轮这两个挑战串，答案固定，省掉每次开机重算
 const ZLIB_KNOWN = { "82B465AD16BED311E52338A26230555DD61E2B7E": 18441, "53EF29F4031C24912354EB3BAE242AC5D6019F6D": 9083 };
@@ -649,10 +662,12 @@ async function zlibFetchOk(url) {
       "referer": ZLIB_BASE + "/",
     };
     const ck = [];
-    if (zlibUserCookie) ck.push(zlibUserCookie);
+    // 动态校验值放前面（新值优先），登录 cookie 放后面
     if (zlibBsrv) ck.push("bsrv=" + zlibBsrv);
     if (zlibTok) ck.push("c_token=" + zlibTok, "c_time=" + zlibCtime);
+    if (zlibUserCookie) ck.push(zlibUserCookie);
     if (ck.length) h["cookie"] = ck.join("; ");
+    const ckNames = ck.map(x => x.split("=")[0].trim()).join(",");
     try {
       res = await fetch(url, { headers: h, redirect: "follow" });
     } catch (e) {
@@ -668,7 +683,7 @@ async function zlibFetchOk(url) {
     const mb = /bsrv=([0-9a-fA-F]+)/.exec(sc);
     if (mb) zlibBsrv = mb[1];
     const ct = res.headers.get("content-type") || "";
-    zlibDiagAdd("a" + attempt + " status=" + res.status + " " + (mb ? "bsrv" : "no-bsrv") + " ck=" + ck.length);
+    zlibDiagAdd("a" + attempt + " status=" + res.status + " " + (mb ? "bsrv" : "no-bsrv") + " ck=" + ck.length + (ckNames ? " [" + ckNames + "]" : ""));
     if (res.status !== 503) return res;
     if (!/text\/html/i.test(ct)) return res;
     const t = await res.text();
