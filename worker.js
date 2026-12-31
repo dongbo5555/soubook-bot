@@ -562,40 +562,46 @@ async function pumpJob(env, chat, opts = {}) {
 // 然后带上 c_token = c + i、c_time=0.0264、bsrv=<响应里发的> 重新请求就能进。
 const ZLIB_BASE = "https://zh.zlib.bz";
 const ZLIB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
-let zlibBsrv = "", zlibTok = "";
+let zlibBsrv = "", zlibTok = "", zlibCtime = "0.0264";
 // 可选：在 Cloudflare 变量里配 ZLIB_COOKIE（浏览器登录 Z-Library 后的整条 cookie），
 // 配了就用账号的下载额度（匿名每天只有 5 次）
 let zlibUserCookie = "";
-function zlibSetEnv(env) { if (env && env.ZLIB_COOKIE) zlibUserCookie = String(env.ZLIB_COOKIE); }
+let zlibEnv = null;
+function zlibSetEnv(env) { if (env) zlibEnv = env; if (env && env.ZLIB_COOKIE) zlibUserCookie = String(env.ZLIB_COOKIE); }
 const zlibSolved = {};
 // 站点目前就轮这两个挑战串，答案固定，省掉每次开机重算
 const ZLIB_KNOWN = { "82B465AD16BED311E52338A26230555DD61E2B7E": 18441, "53EF29F4031C24912354EB3BAE242AC5D6019F6D": 9083 };
+// 自检记录：出问题时 /zl 的提示和 /zdiag 能看到卡在哪一步
+let zlibDiag = { at: 0, url: "", steps: [] };
+function zlibDiagReset(url) { zlibDiag = { at: Date.now(), url: String(url), steps: [] }; }
+function zlibDiagAdd(s) { if (zlibDiag.steps.length < 20) zlibDiag.steps.push(String(s).slice(0, 240)); }
 
-// 只处理 ASCII、长度 < 56 的串，单块 SHA-1
-function zlibSha1(str) {
-  const H0 = 0x67452301, H1 = 0xEFCDAB89, H2 = 0x98BADCFE, H3 = 0x10325476, H4 = 0xC3D2E1F0;
-  const W = new Int32Array(80);
+// 只处理 ASCII、长度 < 56 的串，单块 SHA-1；结果写进共享数组，循环里不分配内存
+const _zW = new Int32Array(80);
+const _zH = new Int32Array(5);
+function zlibSha1Words(str) {
+  const W = _zW;
   const len = str.length;
-  let w0 = 0, i = 0;
-  for (i = 0; i < len; i++) {
+  let w0 = 0;
+  for (let i = 0; i < len; i++) {
     w0 = (w0 << 8) | (str.charCodeAt(i) & 0xff);
-    if (i % 4 === 3) { W[(i - 3) / 4] = w0; w0 = 0; }
+    if ((i & 3) === 3) { W[i >> 2] = w0; w0 = 0; }
   }
-  const rem = len % 4;
+  const rem = len & 3;
   if (rem) {
-    const idx = (len - rem) / 4;
+    const idx = len >> 2;
     W[idx] = (w0 << (8 * (4 - rem))) | (0x80 << (8 * (3 - rem)));
     for (let k = idx + 1; k < 15; k++) W[k] = 0;
   } else {
-    W[len / 4] = 0x80000000;
-    for (let k = len / 4 + 1; k < 15; k++) W[k] = 0;
+    W[len >> 2] = 0x80000000;
+    for (let k = (len >> 2) + 1; k < 15; k++) W[k] = 0;
   }
   W[15] = len * 8;
   for (let t = 16; t < 80; t++) {
     const x = W[t - 3] ^ W[t - 8] ^ W[t - 14] ^ W[t - 16];
     W[t] = (x << 1) | (x >>> 31);
   }
-  let a = H0, b = H1, c = H2, d = H3, e = H4;
+  let a = 0x67452301, b = 0xEFCDAB89, c = 0x98BADCFE, d = 0x10325476, e = 0xC3D2E1F0;
   for (let t = 0; t < 80; t++) {
     let f, k;
     if (t < 20) { f = (b & c) | (~b & d); k = 0x5A827999; }
@@ -605,13 +611,9 @@ function zlibSha1(str) {
     const tmp = (((a << 5) | (a >>> 27)) + f + e + k + W[t]) | 0;
     e = d; d = c; c = (b << 30) | (b >>> 2); b = a; a = tmp;
   }
-  const out = new Uint8Array(20);
-  const h = [H0 + a | 0, H1 + b | 0, H2 + c | 0, H3 + d | 0, H4 + e | 0];
-  for (let k = 0; k < 5; k++) {
-    out[k * 4] = (h[k] >>> 24) & 255; out[k * 4 + 1] = (h[k] >>> 16) & 255;
-    out[k * 4 + 2] = (h[k] >>> 8) & 255; out[k * 4 + 3] = h[k] & 255;
-  }
-  return out;
+  _zH[0] = (0x67452301 + a) | 0; _zH[1] = (0xEFCDAB89 + b) | 0;
+  _zH[2] = (0x98BADCFE + c) | 0; _zH[3] = (0x10325476 + d) | 0;
+  _zH[4] = (0xC3D2E1F0 + e) | 0;
 }
 
 function zlibSolve(c) {
@@ -619,39 +621,79 @@ function zlibSolve(c) {
   if (zlibSolved[c] != null) return zlibSolved[c];
   const n = parseInt(c[0], 16);
   if (!Number.isFinite(n) || n < 0 || n > 18) return -1;
-  for (let i = 0; i < 800000; i++) {
-    const d = zlibSha1(c + i);
-    if (d[n] === 0xb0 && d[n + 1] === 0x0b) { zlibSolved[c] = i; return i; }
+  const wi = n >> 2, sh = 24 - (n & 3) * 8;
+  const wi2 = (n + 1) >> 2, sh2 = 24 - ((n + 1) & 3) * 8;
+  const t0 = Date.now();
+  for (let i = 0; i < 400000; i++) {
+    zlibSha1Words(c + i);
+    if (((_zH[wi] >>> sh) & 255) === 0xb0 && ((_zH[wi2] >>> sh2) & 255) === 0x0b) {
+      zlibSolved[c] = i;
+      zlibDiagAdd("solved " + c.slice(0, 8) + " i=" + i + " ms=" + (Date.now() - t0));
+      return i;
+    }
   }
+  zlibDiagAdd("unsolved " + c.slice(0, 8) + " ms=" + (Date.now() - t0));
   return -1;
 }
 
 async function zlibFetchOk(url) {
+  zlibDiagReset(url);
   let res = null;
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (attempt >= 1) await new Promise(r => setTimeout(r, Math.min(1200, 300 * attempt)));
+    const tReq = Date.now();
     const h = {
       "user-agent": ZLIB_UA,
       "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      "accept-language": "zh-CN,zh;q=0.9",
+      "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
+      "referer": ZLIB_BASE + "/",
     };
     const ck = [];
     if (zlibUserCookie) ck.push(zlibUserCookie);
     if (zlibBsrv) ck.push("bsrv=" + zlibBsrv);
-    if (zlibTok) ck.push("c_token=" + zlibTok, "c_time=0.0264");
-    if (ck.length) h.cookie = ck.join("; ");
-    res = await fetch(url, { headers: h, redirect: "follow" });
-    const sc = res.headers.get("set-cookie") || "";
+    if (zlibTok) ck.push("c_token=" + zlibTok, "c_time=" + zlibCtime);
+    if (ck.length) h["cookie"] = ck.join("; ");
+    try {
+      res = await fetch(url, { headers: h, redirect: "follow" });
+    } catch (e) {
+      zlibDiagAdd("a" + attempt + " fetch err " + ((e && e.message) || e));
+      throw e;
+    }
+    // Workers 里多个 set-cookie 要用 getSetCookie，普通 get 只给第一个
+    let sc = "";
+    try {
+      const arr = (typeof res.headers.getSetCookie === "function") ? res.headers.getSetCookie() : [];
+      sc = (arr && arr.length ? arr.join("; ") : (res.headers.get("set-cookie") || ""));
+    } catch { sc = res.headers.get("set-cookie") || ""; }
     const mb = /bsrv=([0-9a-fA-F]+)/.exec(sc);
     if (mb) zlibBsrv = mb[1];
+    const ct = res.headers.get("content-type") || "";
+    zlibDiagAdd("a" + attempt + " status=" + res.status + " " + (mb ? "bsrv" : "no-bsrv") + " ck=" + ck.length);
     if (res.status !== 503) return res;
-    if (!/text\/html/i.test(res.headers.get("content-type") || "")) return res;
+    if (!/text\/html/i.test(ct)) return res;
     const t = await res.text();
-    const mc = /a0_0x2a54=\['([0-9A-F]+)'/.exec(t);
-    if (!mc) return res;
+    const mc = /a0_0x2a54=\['([0-9A-F]+)'/.exec(t) || /\[['"]([0-9A-F]{40})['"]\]/.exec(t);
+    if (!mc) {
+      zlibDiagAdd("a" + attempt + " 503 no-token len=" + t.length);
+      return new Response(t, { status: 503, headers: { "content-type": "text/html; charset=utf-8" } });
+    }
     const c = mc[1];
     const i = zlibSolve(c);
-    if (i < 0) return res;
+    if (i < 0) {
+      zlibDiagAdd("a" + attempt + " solve-fail " + c.slice(0, 8));
+      return new Response(t, { status: 503, headers: { "content-type": "text/html; charset=utf-8" } });
+    }
     zlibTok = c + i;
+    // 和浏览器一样，c_time 用这次算口令实际花的时间（秒）
+    zlibCtime = (((Date.now() - tReq) / 1000) || 0.03).toFixed(4);
+    zlibDiagAdd("challenge tok=" + c.slice(0, 8) + " i=" + i + " ctime=" + zlibCtime);
+    // 算出来的答案存一份，下次别的实例直接查表，不用再烧 CPU
+    if (zlibEnv && zlibEnv.BOOKS) {
+      try {
+        const cur = JSON.parse((await zlibEnv.BOOKS.get("zlib:tok")) || "{}");
+        if (cur[c] == null) { cur[c] = i; await zlibEnv.BOOKS.put("zlib:tok", JSON.stringify(cur)); }
+      } catch {}
+    }
   }
   return res;
 }
@@ -665,10 +707,23 @@ function zlibDecode(s) {
 }
 
 async function zlibSearch(kw, limit = 8) {
+  // 查表：上次算出来的挑战答案
+  if (zlibEnv && zlibEnv.BOOKS) {
+    try {
+      const m = JSON.parse((await zlibEnv.BOOKS.get("zlib:tok")) || "{}");
+      for (const k in m) if (ZLIB_KNOWN[k] == null && Number.isFinite(m[k])) ZLIB_KNOWN[k] = m[k];
+    } catch {}
+  }
   const url = ZLIB_BASE + "/s/" + encodeURIComponent(kw);
   const res = await zlibFetchOk(url);
-  if (!res.ok) throw new Error("HTTP " + res.status);
+  if (!res.ok) {
+    zlibDiagAdd("final status=" + res.status);
+    throw new Error("ZLIB_HTTP_" + res.status);
+  }
   const html = await res.text();
+  const itemN = (html.match(/<div class="book-item/g) || []).length;
+  zlibDiagAdd("html len=" + html.length + " items=" + itemN);
+  const noHit = /class="notFound\b/.test(html) || /没有找到任何信息/.test(html);
   const chunks = html.split(/<div class="book-item/).slice(1);
   const out = [];
   for (const chunk of chunks) {
@@ -702,6 +757,12 @@ async function zlibSearch(kw, limit = 8) {
       },
     });
   }
+  // 页面能打开、也没写「没找到」，却一条都解析不出来 = 改版/被拦，别再糊弄成「没搜到」
+  if (!out.length && !noHit) {
+    zlibDiagAdd("parse-empty " + (noHit ? "nohit" : "no-notfound-mark"));
+    throw new Error("ZLIB_PARSE_EMPTY");
+  }
+  zlibDiagAdd("result count=" + out.length);
   return out;
 }
 
@@ -741,17 +802,52 @@ async function sendBinDoc(env, chat, name, buf, mime) {
   if (!j.ok) await send(env, chat, "发送失败：" + (j.description || r.status));
 }
 
+// 把内部错误翻成一句人话（别老说「抽风」，卡在哪就说到哪）
+function zlibErrText(e) {
+  const m = String((e && e.message) || e || "");
+  const hm = /ZLIB_HTTP_(\d+)/.exec(m);
+  if (hm) {
+    const st = hm[1];
+    if (st === "503") return "站点验证没通过（HTTP 503）";
+    if (st === "403" || st === "429" || st === "1020") return "站点拒绝了请求（HTTP " + st + "）";
+    return "站点返回 HTTP " + st;
+  }
+  if (/ZLIB_PARSE_EMPTY/.test(m)) return "页面解析不到结果（站点可能改版了）";
+  if (/fetch failed|network|timeout|aborted|ETIMEDOUT|ECONN/i.test(m)) return "连不上站点";
+  return "站点这会儿可能抽风";
+}
+
 async function zlibCmd(env, chat, kw) {
   if (!kw) return send(env, chat, "用法：/zl 书名");
   zlibSetEnv(env);
   const tip = await send(env, chat, `📚 正在 Z-Library 搜《${kw}》…`).catch(() => null);
   const mid = msgIdOf(tip);
-  let list = [];
-  try { list = await zlibSearch(kw, 12); } catch (e) { console.log("zlib search err", (e && e.message) || e); }
-  if (!list.length) return editOrSend(env, chat, mid, `Z-Library 没搜到《${kw}》（站点这会儿可能抽风，过会儿再试）。`);
+  let list = [], err = null;
+  try { list = await zlibSearch(kw, 12); } catch (e) { err = e; console.log("zlib search err", (e && e.message) || e); }
+  if (!list.length) {
+    const why = err ? zlibErrText(err) : "没有这本书";
+    const extra = err ? "，发 /zdiag " + kw + " 可看卡在哪一步" : "";
+    return editOrSend(env, chat, mid, `Z-Library 没搜到《${kw}》（${why}${extra}）。`);
+  }
   await kvPut(env, "q:" + chat, { kw, books: list, page: 0 });
   const v = resultView({ kw, books: list }, 0);
   return editOrSend(env, chat, mid, v.text, v.kb);
+}
+
+// 自检：/zdiag 书名 —— 把这次请求每一步（状态码、挑战、解析条数）直接打出来
+async function zlibDiagCmd(env, chat, kw) {
+  zlibSetEnv(env);
+  kw = kw || "古龙";
+  let list = [], err = null;
+  const t0 = Date.now();
+  try { list = await zlibSearch(kw, 3); } catch (e) { err = e; }
+  const lines = [
+    `🔬 Z-Library 自检《${kw}》`,
+    err ? "结果：失败 " + ((err && err.message) || err) : "结果：" + list.length + " 条：" + list.map(b => b.name).join(" / ").slice(0, 200),
+    "耗时：" + (Date.now() - t0) + "ms",
+    ...zlibDiag.steps.slice(0, 12),
+  ];
+  return send(env, chat, lines.join("\n").slice(0, 3500));
 }
 
 async function zlibDownload(env, chat, idx) {
@@ -792,6 +888,7 @@ async function zlibDownload(env, chat, idx) {
     await send(env, chat, "下载没成功，过会儿再点一次试试。");
   }
 }
+
 
 
 // ============================ 公版书源 ============================
@@ -979,6 +1076,7 @@ async function handleUpdate(u, env) {
       "/random 书库随机一本\n" +
       "/ws 关键词 维基文库 · /gb 关键词 古登堡 · /ia 关键词 IA 中文书库\n" +
       "/zl 关键词 只搜 Z-Library（直接下整本 epub/pdf/txt 等原格式文件）\n" +
+      "/zdiag 关键词 Z-Library 搜不到时自检一下\n" +
       "/me 看自己 ID\n" +
       (isAdmin ? "管理员：发 .txt 入库 · 发 书源.json 换书源 · /sources /reloadsrc /addurl 书名 链接 /delbook 书名 /reload /stats" : ""));
   }
@@ -1047,6 +1145,7 @@ async function handleUpdate(u, env) {
   if (cmd === "/ws") return await wsSearch(env, chat, arg);
   if (cmd === "/gb") return await gbSearch(env, chat, arg);
   if (cmd === "/ia") return await iaSearch(env, chat, arg);
+  if (cmd === "/zdiag") return await zlibDiagCmd(env, chat, arg);
   if (cmd === "/zl" || cmd === "/zlib") return await zlibCmd(env, chat, arg);
   if (cmd === "/s" || cmd === "/search") return await libSearch(env, chat, arg);
 
@@ -1067,6 +1166,20 @@ export default {
       const hook = url.origin + "/webhook";
       const j = await tg(env, "setWebhook", { url: hook, secret_token: env.WEBHOOK_SECRET || undefined, allowed_updates: ["message", "callback_query"] });
       return new Response(JSON.stringify(j), { headers: { "content-type": "application/json" } });
+    }
+    if (url.pathname === "/zdiag") {
+      zlibSetEnv(env);
+      const q = url.searchParams.get("q") || "古龙";
+      let out;
+      try {
+        const r = await zlibSearch(q, 3);
+        out = { ok: true, count: r.length, sample: r.slice(0, 3).map(b => b.name), diag: zlibDiag };
+      } catch (e) {
+        out = { ok: false, err: String((e && e.message) || e), diag: zlibDiag };
+      }
+      out.colo = (req.cf && req.cf.colo) || "";
+      out.ray = req.headers.get("cf-ray") || "";
+      return new Response(JSON.stringify(out, null, 2), { headers: { "content-type": "application/json; charset=utf-8" } });
     }
     if (url.pathname !== "/webhook" || req.method !== "POST") return new Response("soubook worker ok");
     if (env.WEBHOOK_SECRET && req.headers.get("x-telegram-bot-api-secret-token") !== env.WEBHOOK_SECRET)
