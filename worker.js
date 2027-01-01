@@ -2,7 +2,8 @@
 // 在线：Legado 书源（搜书 / 目录 / 在线阅读）
 // 本地：KV 书库（管理员发 .txt 入库）+ 公版书源（维基文库 / 古登堡 / IA）
 
-import { normalizeSources, searchAll, searchSource, loadToc, loadTocPage, tocPageUrls, loadContent, htmlToText, friendlyErr } from "./source.js";
+import { normalizeSources, searchAll, searchSource, loadToc, loadTocPage, tocPageUrls, loadContent, htmlToText, decodeEntities, friendlyErr } from "./source.js";
+import { decodeGbk } from "./gbk.js";
 import { BUILTIN_SOURCES } from "./sources-data.js";
 
 const ADMIN = (env) => (env.ADMIN_IDS || "").split(",").map(s => parseInt(s.trim(), 10)).filter(Boolean);
@@ -169,7 +170,10 @@ async function loadSources(env) {
     if (t) arr = JSON.parse(t);
   } catch { arr = null; }
   if (!Array.isArray(arr) || !arr.length) arr = BUILTIN_SOURCES;
-  return normalizeSources(arr);
+  const out = normalizeSources(arr);
+  // 爱下电子书是写死在代码里的书源（不走 Legado 规则），补一个虚拟书源对象让后面的流程能查到
+  if (!out.some(s => s.ix)) out.push(IX_SRC);
+  return out;
 }
 
 function resultView(q, page) {
@@ -197,14 +201,16 @@ const PREFERRED_SRC = ["阅友", "小说p", "去看小说", "滋滋", "第九中
 function pickSources(env, sources) {
   let max = parseInt((env && env.SEARCH_MAX) || "3", 10);
   if (!Number.isFinite(max) || max < 1) max = 3;
-  max = Math.min(max, sources.length);
+  // 爱下电子书是代码里单独走的（不走 Legado 规则），这里排除掉，免得重复搜
+  const pool = sources.filter(s => !s.ix);
+  max = Math.min(max, pool.length);
   const picked = [];
   for (const kw of PREFERRED_SRC) {
     if (picked.length >= max) break;
-    const s = sources.find(x => x.name.includes(kw) && !picked.includes(x));
+    const s = pool.find(x => x.name.includes(kw) && !picked.includes(x));
     if (s) picked.push(s);
   }
-  for (const s of sources) { if (picked.length >= max) break; if (!picked.includes(s)) picked.push(s); }
+  for (const s of pool) { if (picked.length >= max) break; if (!picked.includes(s)) picked.push(s); }
   return picked;
 }
 
@@ -214,12 +220,16 @@ async function onlineSearch(env, chat, kw) {
   try { sources = pickSources(env, await loadSources(env)); } catch (e) { console.log("loadSources err", (e && e.message) || e); }
 
   let tip = null;
-  try { tip = await send(env, chat, `🔍 正在搜《${kw}》…（${sources.length} 个在线书源 + Z-Library）`); } catch {}
+  try { tip = await send(env, chat, `🔍 正在搜《${kw}》…（${sources.length} 个在线书源 + Z-Library + 爱下电子书）`); } catch {}
   const mid = msgIdOf(tip);
 
-  // Z-Library 和普通书源并发搜；它那边抽风/超时就当没有，不影响其它源
+  // Z-Library、爱下电子书和普通书源并发搜；它们抽风/超时就当没有，不影响其它源
   const zlP = Promise.race([
     zlibSearch(kw, 6).catch(() => []),
+    new Promise(res => setTimeout(() => res([]), 6500)),
+  ]);
+  const ixP = Promise.race([
+    ixSearch(kw, 6).catch(() => []),
     new Promise(res => setTimeout(() => res([]), 6500)),
   ]);
   let books = [];
@@ -231,6 +241,10 @@ async function onlineSearch(env, chat, kw) {
   try {
     const zl = await zlP;
     if (zl && zl.length) books = books.concat(zl);
+  } catch {}
+  try {
+    const ix = await ixP;
+    if (ix && ix.length) books = books.concat(ix);
   } catch {}
 
   let v;
@@ -288,7 +302,7 @@ async function openBook(env, chat, idx) {
   const tip = await send(env, chat, `📖 正在加载《${b.name}》的目录…`).catch(() => null);
   const mid = msgIdOf(tip);
   let toc;
-  try { toc = await loadToc(src, b.url); }
+  try { toc = await srcLoadToc(src, b.url); }
   catch (e) { await editOrSend(env, chat, mid, `《${b.name}》加载失败：${friendlyErr(e)}`); return; }
 
   // 目录分页补全：最多再抓 5 页 / 8 秒，抓不到就先用手上这些
@@ -338,7 +352,7 @@ async function readChapter(env, chat, idx, asFile) {
   if (!asFile) tip = await send(env, chat, `📖 正在读取「${ch.t}」…`).catch(() => null);
   const mid = msgIdOf(tip);
   let text;
-  try { text = await loadContent(src, ch.u, { wantTotal: true }); }
+  try { text = await srcLoadContent(src, ch.u, { wantTotal: true }); }
   catch (e) {
     const msg = `「${ch.t}」没取到正文：${friendlyErr(e)}\n点下面按钮重试一次。`;
     await editOrSend(env, chat, mid, msg, [[{ text: "🔄 重新读取", callback_data: "oc:" + idx }]]);
@@ -383,6 +397,8 @@ function jobProgress(job) {
 async function startDownload(env, chat, mid) {
   const st = await kvGet(env, "t:" + chat);
   if (!st || !st.chapters || !st.chapters.length) { await send(env, chat, "目录过期了，重新搜一次这本书。"); return; }
+  // 爱下电子书有站点自己的整本 TXT，不用一章章抓
+  if (st.book && st.book.ix) return await ixDownload(env, chat, st.book);
   const old = await kvGet(env, jobKey(chat));
   if (old && !old.done) {
     await send(env, chat, `《${old.name}》还在下载中（${old.idx}/${old.total} 章），下完会自动发给你。`);
@@ -475,7 +491,7 @@ async function pumpJob(env, chat, opts = {}) {
     if (!ch) continue;
     used += 6;  // 一章最多 3 页、每页最多重试 1 次 = 6 个子请求
     try {
-      const t = await loadContent(src, ch.u, { budgetMs: 12000 });
+      const t = await srcLoadContent(src, ch.u, { budgetMs: 12000 });
       pieces.push(`\n\n${ch.t}\n\n${t}`);
       job.ok++;
       delete job.ftries[ci];
@@ -906,6 +922,320 @@ async function zlibDownload(env, chat, idx) {
 
 
 
+// ============================ 爱下电子书（ixdzs8.com）============================
+// 小说在线阅读站：搜索 / 目录 / 正文都能直接抓；整本 TXT 走站点自带的 zip 下载（下载后在这里解压、转码）。
+const IX_BASE = "https://ixdzs8.com";
+// 这个站的防护会挡「HTTP/1.1 + 浏览器 UA」，用中性 UA 反而一路通行
+const IX_UA = "Mozilla/5.0 (compatible; soubook-bot/1.0)";
+const IX_SRC_IDX = -3;
+const IX_SRC = { idx: IX_SRC_IDX, name: "爱下电子书", base: IX_BASE, enabled: true, ix: true };
+let ixCks = [];
+let ixDiag = [];
+
+// 校验 cookie 跟站点后端节点是绑的，站点只认排在最前面的那个 __cn_v —— 这里按轮次换顺序试
+function ixCookieHeader(turn) {
+  if (!ixCks.length) return "";
+  let list = ixCks.slice();
+  if (turn && list.length > 1) {
+    const k = turn % list.length;
+    list = list.slice(k).concat(list.slice(0, k));
+  }
+  return list.join("; ");
+}
+function ixDiagAdd(s) { if (ixDiag.length < 30) ixDiag.push(String(s).slice(0, 240)); }
+
+// 正文页前面有一层 JS 校验：先返回几百字节的小页面，脚本里算一个 __cn_v cookie，带着它再请求就放行。
+// 形如：var s=(1449873).toString(36)+(1195).toString(36); document.cookie="__cn_v=188.166.230.94"+"_"+s;
+function ixParseChallenge(html) {
+  const m = /var\s+s\s*=\s*\((\d+)\)\.toString\(36\)\s*\+\s*\((\d+)\)\.toString\(36\)/.exec(html);
+  const c = /document\.cookie\s*=\s*"__cn_v=([^"]+)"\s*\+\s*"_"\s*\+\s*s/.exec(html);
+  if (!m || !c) return "";
+  return "__cn_v=" + c[1] + "_" + Number(m[1]).toString(36) + Number(m[2]).toString(36);
+}
+
+async function ixRaw(url, opts = {}) {
+  const headers = {
+    "user-agent": IX_UA,
+    "accept": opts.accept || "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "accept-language": "zh-CN,zh;q=0.9",
+  };
+  if (opts.referer) headers.referer = opts.referer;
+  if (opts.ajax) headers["x-requested-with"] = "XMLHttpRequest";
+  if (opts.form) headers["content-type"] = "application/x-www-form-urlencoded; charset=UTF-8";
+  const ck = ixCookieHeader(opts.turn || 0);
+  if (ck) headers.cookie = ck;
+  return fetch(url, { method: opts.method || "GET", headers, body: opts.body, redirect: "follow" });
+}
+
+async function ixGetText(url, referer) {
+  let code = 0;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const res = await ixRaw(url, { referer, turn: attempt });
+    const text = await res.text();
+    // 站点校验页：几百字节的小页面，里面用脚本写 __cn_v cookie，照着算出来带上再请求一次。
+    // 这个 cookie 跟后端节点是绑的，命中别的节点会再给一张新的 —— 记下来，下一轮换着试。
+    if (text.length < 4096 && text.includes("__cn_v")) {
+      const ck = ixParseChallenge(text);
+      if (ck) ixCks = [ck].concat(ixCks.filter(x => x !== ck)).slice(0, 4);
+      ixDiagAdd("challenge#" + attempt + (ck ? " ok" : " unparsed"));
+      continue;
+    }
+    if (res.ok) return text;
+    code = res.status;
+    if (res.status === 403 || res.status === 503) continue;
+    break;
+  }
+  throw new Error(code ? ("IX_HTTP_" + code) : "IX_CHALLENGE");
+}
+
+function ixText(s) {
+  return decodeEntities(String(s || "").replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+}
+
+function ixErrText(e) {
+  const m = String((e && e.message) || e || "");
+  const hm = /IX_HTTP_(\d+)/.exec(m);
+  if (hm) return "站点返回 HTTP " + hm[1];
+  if (/IX_CHALLENGE/.test(m)) return "站点校验没过";
+  if (/IX_NO_TOC/.test(m)) return "没解析出目录";
+  if (/IX_PARSE_EMPTY/.test(m)) return "没解析出正文";
+  if (/timeout|aborted|network|fetch failed/i.test(m)) return "请求超时";
+  return m.slice(0, 60) || "失败";
+}
+
+async function ixSearch(kw, limit = 8) {
+  const html = await ixGetText(IX_BASE + "/bsearch?q=" + encodeURIComponent(kw));
+  const out = [];
+  const seen = new Set();
+  const re = /<li[^>]*class="burl"[^>]*>[\s\S]*?<\/li>/g;
+  let m;
+  while ((m = re.exec(html)) && out.length < limit) {
+    const it = m[0];
+    const a = /class="bname"[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/.exec(it)
+      || /<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/.exec(it);
+    if (!a) continue;
+    let url = a[1];
+    if (/^\/\//.test(url)) url = "https:" + url;
+    else if (/^\//.test(url)) url = IX_BASE + url;
+    if (!/^https?:/i.test(url) || seen.has(url)) continue;
+    const name = ixText(a[2]);
+    if (!name) continue;
+    seen.add(url);
+    const au = /class="bauthor"[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/.exec(it);
+    const intro = /class="l-p2"[^>]*>([\s\S]*?)<\/p>/.exec(it);
+    const size = /class="size"[^>]*>([\s\S]*?)<\/span>/.exec(it);
+    const lz = /class="lz"[^>]*>([\s\S]*?)<\/span>/.exec(it);
+    const idm = /\/read\/(\d+)/.exec(url);
+    out.push({
+      name,
+      author: au ? ixText(au[1]) : "",
+      intro: intro ? ixText(intro[1]) : "",
+      kind: [lz ? ixText(lz[1]) : "", size ? ixText(size[1]) : ""].filter(Boolean).join(" · "),
+      url,
+      srcIdx: IX_SRC_IDX,
+      srcName: "爱下电子书",
+      ix: { id: idm ? idm[1] : "" },
+    });
+  }
+  ixDiagAdd("search " + kw + " -> " + out.length);
+  return out;
+}
+
+async function ixLoadToc(bookUrl) {
+  const bid = (/\/read\/(\d+)/.exec(bookUrl) || [])[1] || "";
+  const html = await ixGetText(bookUrl);
+  const nameM = /<h1[^>]*>([\s\S]*?)<\/h1>/.exec(html);
+  const authorM = /作者：\s*<a[^>]*>([\s\S]*?)<\/a>/.exec(html) || /class="bauthor"[^>]*>([\s\S]*?)<\/a>/.exec(html);
+  const introM = /<p[^>]*id="intro"[^>]*>([\s\S]*?)<\/p>/.exec(html);
+  const latestM = /最新：\s*<a[^>]*>([\s\S]*?)<\/a>/.exec(html);
+
+  // 章节列表：站点有个目录接口 /novel/clist/，一次给全书章节；拿不到就退回页面上那部分链接
+  let chapters = [];
+  if (bid) {
+    try {
+      const r = await ixRaw(IX_BASE + "/novel/clist/", {
+        method: "POST", body: "bid=" + encodeURIComponent(bid), referer: bookUrl, ajax: true, form: true,
+      });
+      const j = JSON.parse(await r.text());
+      const arr = (j && j.data) || [];
+      for (const c of arr) {
+        if (String(c.ctype) !== "0") continue;   // ctype=1 是卷名，不是章节
+        const n = parseInt(c.ordernum, 10);
+        if (!Number.isFinite(n) || n < 1) continue;
+        const tt = ixText(c.title);
+        if (!tt) continue;
+        chapters.push({ t: tt, u: IX_BASE + "/read/" + bid + "/p" + n + ".html" });
+      }
+      ixDiagAdd("clist -> " + chapters.length);
+    } catch (e) { ixDiagAdd("clist err " + ((e && e.message) || e)); }
+  }
+  if (!chapters.length) {
+    const i0 = html.search(/id="a-list"/);
+    const seg = i0 >= 0 ? html.slice(i0) : html;
+    const re = /<a[^>]*href="(\/read\/\d+\/p\d+\.html)"[^>]*>([\s\S]*?)<\/a>/g;
+    let mm;
+    while ((mm = re.exec(seg))) {
+      const tt = ixText(mm[2]);
+      if (tt) chapters.push({ t: tt, u: IX_BASE + mm[1] });
+    }
+  }
+  if (!chapters.length) throw new Error("IX_NO_TOC");
+
+  return {
+    chapters,
+    name: nameM ? ixText(nameM[1]) : "",
+    author: authorM ? ixText(authorM[1]) : "",
+    intro: introM ? ixText(introM[1]) : "",
+    kind: "",
+    latest: latestM ? ixText(latestM[1]) : "",
+    tocUrl: bookUrl,
+    moreToc: [],
+  };
+}
+
+async function ixLoadContent(url) {
+  const html = await ixGetText(url, IX_BASE + "/");
+  let body = "";
+  const art = /<article[^>]*class="page-content"[^>]*>([\s\S]*?)<\/article>/.exec(html);
+  if (art) body = art[1];
+  else {
+    const sec = /<section[^>]*>([\s\S]*?)<\/section>/.exec(html);
+    if (sec) body = sec[1];
+  }
+  if (!body) throw new Error("IX_PARSE_EMPTY");
+  body = body
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<style[\s\S]*?<\/style>/gi, "")
+    .replace(/<h2[\s\S]*?<\/h2>/i, "")
+    .replace(/<div[^>]*class="chapter-meta"[\s\S]*?<\/div>/i, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>/gi, "\n")
+    .replace(/<[^>]+>/g, "");
+  const text = decodeEntities(body).replace(/\u00a0/g, " ").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (!text) throw new Error("IX_PARSE_EMPTY");
+  return text;
+}
+
+// 站点自己给的是 zip（里面一个 GBK 的 txt）。这里按中央目录找到 txt、解压、转成 UTF-8 再发。
+function ixZipEntries(buf) {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let eocd = -1;
+  const start = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= start; i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) return [];
+  const count = dv.getUint16(eocd + 10, true);
+  let p = dv.getUint32(eocd + 16, true);
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    if (p + 46 > buf.length || dv.getUint32(p, true) !== 0x02014b50) break;
+    const method = dv.getUint16(p + 10, true);
+    const csize = dv.getUint32(p + 20, true);
+    const usize = dv.getUint32(p + 24, true);
+    const nlen = dv.getUint16(p + 28, true);
+    const elen = dv.getUint16(p + 30, true);
+    const clen = dv.getUint16(p + 32, true);
+    const lho = dv.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(buf.subarray(p + 46, p + 46 + nlen));
+    const lnlen = dv.getUint16(lho + 26, true);
+    const lelen = dv.getUint16(lho + 28, true);
+    const dataStart = lho + 30 + lnlen + lelen;
+    if (dataStart + csize <= buf.length) out.push({ name, method, csize, usize, dataStart });
+    p += 46 + nlen + elen + clen;
+  }
+  return out;
+}
+
+async function ixInflate(bytes, method) {
+  if (method === 0) return bytes;
+  if (method !== 8) throw new Error("IX_ZIP_METHOD_" + method);
+  const ds = new DecompressionStream("deflate-raw");
+  const stream = new Blob([bytes]).stream().pipeThrough(ds);
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+function ixDecodeText(u8) {
+  try {
+    const s = new TextDecoder("utf-8", { fatal: true }).decode(u8);
+    if (s) return s;
+  } catch {}
+  try { return new TextDecoder("gbk").decode(u8); } catch {}
+  try { return decodeGbk(u8); } catch {}
+  return new TextDecoder("utf-8").decode(u8);
+}
+
+async function ixDownload(env, chat, book) {
+  const bid = (book && book.ix && book.ix.id) || ((/\/read\/(\d+)/.exec(book.url || "") || [])[1] || "");
+  if (!bid) return send(env, chat, "这本书的编号没拿到，重新搜一下。");
+  await send(env, chat, `📥 正在下载《${book.name}》整本 TXT…`);
+  try {
+    const res = await ixRaw(IX_BASE + "/down?id=" + bid + "&type=zip", { referer: book.url || (IX_BASE + "/read/" + bid + "/") });
+    if (!res.ok) return send(env, chat, `下载失败：站点返回 HTTP ${res.status}，过会儿再点一次试试。`);
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    if (/text\/html/.test(ct)) return send(env, chat, "这个下载链接跳到了网页（可能被限流了），过会儿再点一次试试。");
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.length < 4 || buf[0] !== 0x50 || buf[1] !== 0x4b) return send(env, chat, "下载到的不是压缩包，过会儿再点一次试试。");
+
+    const ent = ixZipEntries(buf).filter(e => /\.txt$/i.test(e.name))[0];
+    if (!ent) return send(env, chat, "压缩包里没找到 txt 文件。");
+    if (ent.usize > 45 * 1024 * 1024) {
+      return send(env, chat, `这本书的 TXT 有 ${(ent.usize / 1048576).toFixed(1)} MB，超过 Telegram 的 50MB 上限发不过去。\n可以自己去站点下：${IX_BASE}/read/${bid}/`);
+    }
+    const raw = buf.subarray(ent.dataStart, ent.dataStart + ent.csize);
+    let bytes;
+    try { bytes = await ixInflate(raw, ent.method); }
+    catch (e) {
+      await sendBinDoc(env, chat, `${book.name}.txt.zip`, buf, "application/zip");
+      return send(env, chat, `✅《${book.name}》的压缩包发你了，解压就是 TXT。`);
+    }
+    const text = ixDecodeText(bytes);
+    await sendDoc(env, chat, `${book.name}.txt`, text);
+    await send(env, chat, `✅《${book.name}》整本 TXT 发你了（约 ${(text.length / 10000).toFixed(1)} 万字）。`);
+  } catch (e) {
+    console.log("ix dl err", (e && e.message) || e);
+    await send(env, chat, "下载没成功，过会儿再点一次试试。");
+  }
+}
+
+async function ixCmd(env, chat, kw) {
+  if (!kw) return send(env, chat, "用法：/ix 书名");
+  const tip = await send(env, chat, `📚 正在爱下电子书搜《${kw}》…`).catch(() => null);
+  const mid = msgIdOf(tip);
+  let list = [], err = null;
+  try { list = await ixSearch(kw, 12); } catch (e) { err = e; }
+  if (!list.length) return editOrSend(env, chat, mid, `爱下电子书没搜到《${kw}》${err ? "（" + ixErrText(err) + "）" : ""}。`);
+  await kvPut(env, "q:" + chat, { kw, books: list, page: 0 });
+  const v = resultView({ kw, books: list }, 0);
+  return editOrSend(env, chat, mid, v.text, v.kb);
+}
+
+// 自检：/ixdiag 书名 —— 搜不到时把每一步打出来
+async function ixDiagCmd(env, chat, kw) {
+  kw = kw || "诡秘";
+  ixDiag = [];
+  let list = [], err = null;
+  const t0 = Date.now();
+  try { list = await ixSearch(kw, 3); } catch (e) { err = e; }
+  const lines = [
+    `🔬 爱下电子书自检《${kw}》`,
+    err ? "结果：失败 " + ((err && err.message) || err) : "结果：" + list.length + " 条：" + list.map(b => b.name).join(" / ").slice(0, 200),
+    "耗时：" + (Date.now() - t0) + "ms",
+    ...ixDiag.slice(-8),
+  ];
+  return send(env, chat, lines.join("\n").slice(0, 3500));
+}
+
+// 把爱下电子书当普通书源用：openBook / readChapter / pumpJob 里都走这两个入口
+async function srcLoadToc(src, url) {
+  if (src && src.ix) return await ixLoadToc(url);
+  return await loadToc(src, url);
+}
+async function srcLoadContent(src, url, opts) {
+  if (src && src.ix) return await ixLoadContent(url, opts);
+  return await loadContent(src, url, opts);
+}
+
 // ============================ 公版书源 ============================
 
 async function cachePut(env, chat, items) { await env.BOOKS.put(`cache/${chat}.json`, JSON.stringify(items)); }
@@ -1092,6 +1422,8 @@ async function handleUpdate(u, env) {
       "/ws 关键词 维基文库 · /gb 关键词 古登堡 · /ia 关键词 IA 中文书库\n" +
       "/zl 关键词 只搜 Z-Library（直接下整本 epub/pdf/txt 等原格式文件）\n" +
       "/zdiag 关键词 Z-Library 搜不到时自检一下\n" +
+      "/ix 关键词 只搜爱下电子书（在线看 + 整本 TXT 下载）\n" +
+      "/ixdiag 关键词 爱下电子书搜不到时自检一下\n" +
       "/me 看自己 ID\n" +
       (isAdmin ? "管理员：发 .txt 入库 · 发 书源.json 换书源 · /sources /reloadsrc /addurl 书名 链接 /delbook 书名 /reload /stats" : ""));
   }
@@ -1150,7 +1482,7 @@ async function handleUpdate(u, env) {
     if (!one) return send(env, chat, "没找到这个书源，发 /sources 看列表。");
     const t0 = Date.now();
     let list = [], err = "";
-    try { list = await searchSource(one, kw2, 4500); } catch (e) { err = (e && e.message) || "失败"; }
+    try { list = one.ix ? await ixSearch(kw2, 6) : await searchSource(one, kw2, 4500); } catch (e) { err = (e && e.message) || "失败"; }
     const msg = err
       ? `【${one.name}】失败：${err}（${Date.now() - t0}ms）`
       : `【${one.name}】${Date.now() - t0}ms，搜到 ${list.length} 条` +
@@ -1162,6 +1494,8 @@ async function handleUpdate(u, env) {
   if (cmd === "/ia") return await iaSearch(env, chat, arg);
   if (cmd === "/zdiag") return await zlibDiagCmd(env, chat, arg);
   if (cmd === "/zl" || cmd === "/zlib") return await zlibCmd(env, chat, arg);
+  if (cmd === "/ixdiag") return await ixDiagCmd(env, chat, arg);
+  if (cmd === "/ix") return await ixCmd(env, chat, arg);
   if (cmd === "/s" || cmd === "/search") return await libSearch(env, chat, arg);
 
   if (cmd) return;
